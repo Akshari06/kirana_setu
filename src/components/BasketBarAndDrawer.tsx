@@ -52,8 +52,6 @@ import {
   cancelPendingUpiOrder,
   createPendingUpiOrder,
   fetchLatestOrderStatusFromServer,
-  markUpiOrderAsPaid,
-  markUpiOrderPaymentFailed,
   placeTrackedOrder,
   retryPendingUpiOrder,
 } from '../services/kiranaDb';
@@ -240,8 +238,6 @@ export const BasketBarAndDrawer: React.FC<BasketBarAndDrawerProps> = ({
   );
   const [lastOrderQrLoading, setLastOrderQrLoading] = useState(false);
   const [showLastOrderQrOnMobile, setShowLastOrderQrOnMobile] = useState(false);
-  const [markingPaid, setMarkingPaid] = useState(false);
-  const [markingFailed, setMarkingFailed] = useState(false);
   const [cancellingOrder, setCancellingOrder] = useState(false);
   const [checkingStatus, setCheckingStatus] = useState(false);
   const [returnedFromUpiApp, setReturnedFromUpiApp] = useState(false);
@@ -490,9 +486,7 @@ export const BasketBarAndDrawer: React.FC<BasketBarAndDrawerProps> = ({
     lastOrder?.paymentStatus === 'confirmed' ||
     lastOrder?.paymentStatus === 'Payment Verified' ||
     lastOrder?.paymentStatus === 'Paid' ||
-    lastOrder?.paymentStatus === 'Successful' ||
-    lastOrder?.status === 'Order Confirmed' ||
-    lastOrder?.status === 'Payment Verified';
+    lastOrder?.paymentStatus === 'Successful';
 
   const isLastOrderUnverifiedClaim =
     lastOrder?.paymentMethod === 'UPI' &&
@@ -592,9 +586,7 @@ export const BasketBarAndDrawer: React.FC<BasketBarAndDrawerProps> = ({
         latest.paymentStatus === 'confirmed' ||
         latest.paymentStatus === 'Payment Verified' ||
         latest.paymentStatus === 'Paid' ||
-        latest.paymentStatus === 'Successful' ||
-        latest.status === 'Order Confirmed' ||
-        latest.status === 'Payment Verified';
+        latest.paymentStatus === 'Successful';
       if (isVerified) {
         setStatusCheckNote(
           `Verified! ${shopLabel} confirmed receipt of your UPI payment.`
@@ -625,7 +617,7 @@ export const BasketBarAndDrawer: React.FC<BasketBarAndDrawerProps> = ({
         );
       } else {
         setStatusCheckNote(
-          `Status: Pending payment. Complete payment in your UPI app, then tap "I completed payment" or "Check Payment Status".`
+          'Payment is pending. Opening a UPI app or returning here does not confirm payment; confirmation requires merchant transaction verification.'
         );
       }
     } catch (err) {
@@ -693,57 +685,8 @@ export const BasketBarAndDrawer: React.FC<BasketBarAndDrawerProps> = ({
       .catch(() => {});
   };
 
-  const handleMarkOrderPaid = async () => {
-    if (!lastOrder?.id || markingPaid || markingFailed || cancellingOrder) {
-      return;
-    }
-    setMarkPaidError(null);
-    setMarkingPaid(true);
-    try {
-      await markUpiOrderAsPaid(lastOrder.id);
-      onUpdateLastOrderStatus?.(
-        lastOrder.id,
-        'Awaiting Payment Verification',
-        'paid_by_customer'
-      );
-      setStatusCheckNote(
-        'Verification request sent. Your order stays unconfirmed until the shop owner verifies payment receipt.'
-      );
-    } catch (err) {
-      setMarkPaidError(
-        formatFirestoreErrorForUi(
-          err,
-          'Could not update order status. Please try again.'
-        )
-      );
-    } finally {
-      setMarkingPaid(false);
-    }
-  };
-
-  const handleMarkOrderPaymentFailed = async () => {
-    if (!lastOrder?.id || markingPaid || markingFailed || cancellingOrder) {
-      return;
-    }
-    setMarkPaidError(null);
-    setMarkingFailed(true);
-    try {
-      await markUpiOrderPaymentFailed(lastOrder.id);
-      onUpdateLastOrderStatus?.(lastOrder.id, 'Payment Failed', 'failed');
-    } catch (err) {
-      setMarkPaidError(
-        formatFirestoreErrorForUi(
-          err,
-          'Could not update payment status. Please try again.'
-        )
-      );
-    } finally {
-      setMarkingFailed(false);
-    }
-  };
-
   const handleCancelUnpaidOrder = async () => {
-    if (!lastOrder?.id || markingPaid || markingFailed || cancellingOrder) {
+    if (!lastOrder?.id || cancellingOrder) {
       return;
     }
     setMarkPaidError(null);
@@ -768,6 +711,10 @@ export const BasketBarAndDrawer: React.FC<BasketBarAndDrawerProps> = ({
     skipNavigation = false
   ) => {
     if (!lastOrder?.id || !lastOrder.upiUri) return;
+    window.sessionStorage.setItem(
+      'kiranasetu_pending_upi_order_id',
+      lastOrder.id
+    );
     setUpiChannel(channel);
     setReturnedFromUpiApp(false);
     setStatusCheckNote(null);
@@ -1380,12 +1327,12 @@ export const BasketBarAndDrawer: React.FC<BasketBarAndDrawerProps> = ({
                         <div className="flex items-center justify-between gap-2">
                           <div className="min-w-0">
                             <p className="text-[11px] font-bold text-[#1E5C3E]">
-                              {returnedFromUpiApp
-                                ? 'Returned from UPI app — check verification status'
-                                : 'Live Payment Verification Status'}
+                                {returnedFromUpiApp
+                                  ? 'Returned from UPI app — payment is still pending'
+                                  : 'Payment Status'}
                             </p>
                             <p className="text-[10.5px] text-[#4E5A52]">
-                              Orders stay Pending/Unverified until payment is verified.
+                                Opening the app or returning here is not proof of payment. Only trusted merchant transaction verification can confirm this order.
                             </p>
                           </div>
                           <button
@@ -1577,60 +1524,23 @@ export const BasketBarAndDrawer: React.FC<BasketBarAndDrawerProps> = ({
                         </p>
                       )}
 
-                      <div className="space-y-2 pt-1">
+                      <div className="pt-1">
                         <button
                           type="button"
-                          data-testid="i-have-paid-btn"
-                          disabled={markingPaid || markingFailed || cancellingOrder}
-                          onClick={() => void handleMarkOrderPaid()}
-                          className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[#236B48] px-4 py-3 text-xs font-bold text-white hover:bg-[#1B5539] disabled:opacity-55 cursor-pointer"
+                          data-testid="cancel-unpaid-order-btn"
+                          disabled={cancellingOrder}
+                          onClick={() => void handleCancelUnpaidOrder()}
+                          className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-[#E5DFD3] bg-white px-3 py-2.5 text-[11px] font-semibold text-[#4D524C] hover:bg-[#F8F5EE] disabled:opacity-55 cursor-pointer"
                         >
-                          {markingPaid ? (
-                            <Loader2 className="h-4 w-4 animate-spin" />
+                          {cancellingOrder ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
                           ) : (
-                            <CheckCircle2 className="h-4 w-4" />
+                            <X className="h-3.5 w-3.5" />
                           )}
                           <span>
-                            {markingPaid
-                              ? 'Requesting Verification...'
-                              : 'I completed payment — Request Verification'}
+                            {cancellingOrder ? 'Cancelling...' : 'Cancel Order'}
                           </span>
                         </button>
-
-                        <div className="grid grid-cols-2 gap-2">
-                          <button
-                            type="button"
-                            data-testid="payment-failed-try-again-btn"
-                            disabled={markingPaid || markingFailed || cancellingOrder}
-                            onClick={() => void handleMarkOrderPaymentFailed()}
-                            className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[#F0CFC2] bg-[#FDF0EB] px-3 py-2.5 text-[11px] font-semibold text-[#B84A27] hover:bg-[#f9e1d8] disabled:opacity-55 cursor-pointer"
-                          >
-                            {markingFailed ? (
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            ) : (
-                              <AlertTriangle className="h-3.5 w-3.5" />
-                            )}
-                            <span>
-                              {markingFailed ? 'Updating...' : 'Payment failed'}
-                            </span>
-                          </button>
-                          <button
-                            type="button"
-                            data-testid="cancel-unpaid-order-btn"
-                            disabled={markingPaid || markingFailed || cancellingOrder}
-                            onClick={() => void handleCancelUnpaidOrder()}
-                            className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[#E5DFD3] bg-white px-3 py-2.5 text-[11px] font-semibold text-[#4D524C] hover:bg-[#F8F5EE] disabled:opacity-55 cursor-pointer"
-                          >
-                            {cancellingOrder ? (
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            ) : (
-                              <X className="h-3.5 w-3.5" />
-                            )}
-                            <span>
-                              {cancellingOrder ? 'Cancelling...' : 'Cancel Order'}
-                            </span>
-                          </button>
-                        </div>
                       </div>
                     </div>
                   )}

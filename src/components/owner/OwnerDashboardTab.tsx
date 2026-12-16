@@ -261,9 +261,7 @@ export const OwnerDashboardTab: React.FC<OwnerDashboardTabProps> = ({
         o.status !== 'Delivered' &&
         o.status !== 'Cancelled' &&
         o.status !== 'Payment Rejected' &&
-        o.status !== 'Payment Failed' &&
-        o.status !== 'Payment Pending' &&
-        o.status !== 'Pending payment'
+        o.status !== 'Payment Failed'
     )
     .slice(0, 4);
 
@@ -341,10 +339,10 @@ export const OwnerDashboardTab: React.FC<OwnerDashboardTabProps> = ({
             </span>
             <div>
               <p className="text-xs font-semibold text-[#6F4305]">
-                {awaitingUpiCount} UPI payment{awaitingUpiCount === 1 ? '' : 's'} awaiting manual verification
+                {awaitingUpiCount} UPI payment{awaitingUpiCount === 1 ? '' : 's'} still pending
               </p>
               <p className="mt-0.5 text-xs text-[#8A5A13]">
-                Review submitted UTR numbers and screenshots in UPI Payments before confirming those orders.
+                UPI payments remain unconfirmed until trusted server-side merchant transaction verification is available.
               </p>
             </div>
           </div>
@@ -353,7 +351,7 @@ export const OwnerDashboardTab: React.FC<OwnerDashboardTabProps> = ({
             onClick={() => onNavigate('payments')}
             className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#236B48] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#1B5539] whitespace-nowrap shrink-0 cursor-pointer"
           >
-            <span>Verify UPI Payments</span>
+            <span>View UPI Payments</span>
             <ArrowRight className="h-3.5 w-3.5" />
           </button>
         </div>
@@ -771,6 +769,14 @@ export const OwnerDashboardTab: React.FC<OwnerDashboardTabProps> = ({
                   order.status === 'Paid - awaiting shop confirmation' ||
                   order.status === 'New Order' ||
                   order.status === 'Pending';
+                const isUnverifiedUpi =
+                  order.paymentMethod === 'UPI' &&
+                  ![
+                    'confirmed',
+                    'Payment Verified',
+                    'Paid',
+                    'Successful',
+                  ].includes(order.paymentStatus);
                 const isConfirmed =
                   order.status === 'Order Confirmed' ||
                   order.status === 'Accepted';
@@ -820,15 +826,15 @@ export const OwnerDashboardTab: React.FC<OwnerDashboardTabProps> = ({
                       </div>
 
                       <div className="flex items-center gap-1.5 shrink-0">
-                        {order.status === 'Awaiting Payment Verification' ||
+                        {isUnverifiedUpi ? (
+                          <span className="max-w-40 text-right text-[10px] font-medium text-[#8E5B0C]">
+                            Pending trusted merchant verification
+                          </span>
+                        ) : order.status === 'Awaiting Payment Verification' ||
                         order.paymentStatus === 'Awaiting Verification' ? (
-                          <button
-                            type="button"
-                            onClick={() => onNavigate('payments')}
-                            className="rounded-lg border border-[#EED9B7] bg-[#FEF5E2] px-2.5 py-1 text-[11px] font-semibold text-[#8E5B0C] hover:bg-[#FCEAC6] cursor-pointer"
-                          >
-                            Verify UPI
-                          </button>
+                          <span className="max-w-40 text-right text-[10px] font-medium text-[#8E5B0C]">
+                            Pending trusted merchant verification
+                          </span>
                         ) : isNew ? (
                           <>
                             <button
@@ -838,16 +844,12 @@ export const OwnerDashboardTab: React.FC<OwnerDashboardTabProps> = ({
                                 void onAdvanceOrder(
                                   order,
                                   'Order Confirmed',
-                                  order.paymentMethod === 'UPI'
-                                    ? 'confirmed'
-                                    : order.paymentStatus
+                                  order.paymentStatus
                                 )
                               }
                               className="rounded-lg bg-[#236B48] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#1B5539] disabled:opacity-50 cursor-pointer"
                             >
-                              {order.paymentMethod === 'UPI'
-                                ? 'Confirm payment received'
-                                : 'Confirm'}
+                              Confirm
                             </button>
                             <button
                               type="button"
@@ -856,9 +858,7 @@ export const OwnerDashboardTab: React.FC<OwnerDashboardTabProps> = ({
                                 void onAdvanceOrder(
                                   order,
                                   'Cancelled',
-                                  order.paymentMethod === 'UPI'
-                                    ? 'Payment Rejected'
-                                    : order.paymentStatus
+                                  order.paymentStatus
                                 )
                               }
                               className="rounded-lg border border-[#F0CFC2] bg-[#FDF0EB] px-2 py-1 text-[11px] font-semibold text-[#B84A27] hover:bg-[#f9e1d8] disabled:opacity-50 cursor-pointer"
@@ -874,16 +874,7 @@ export const OwnerDashboardTab: React.FC<OwnerDashboardTabProps> = ({
                               void onAdvanceOrder(
                                 order,
                                 nextQuickStatus,
-                                nextQuickStatus === 'Delivered'
-                                  ? order.paymentStatus === 'confirmed' ||
-                                    order.paymentStatus === 'Payment Verified' ||
-                                    order.paymentStatus === 'Successful'
-                                    ? order.paymentStatus
-                                    : order.paymentMethod === 'COD' ||
-                                        order.paymentMethod === 'Cash on Delivery'
-                                      ? order.paymentStatus
-                                      : 'Paid'
-                                  : order.paymentStatus
+                                order.paymentStatus
                               )
                             }
                             className="rounded-lg border border-[#C5DEC9] bg-[#EAF5EE] px-2.5 py-1 text-[11px] font-semibold text-[#1E5C3E] hover:bg-[#dcf0e3] disabled:opacity-50 cursor-pointer"

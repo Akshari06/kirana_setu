@@ -4,7 +4,6 @@ import {
   Check,
   ClipboardList,
   Clock,
-  QrCode,
   Search,
   X,
 } from 'lucide-react';
@@ -33,9 +32,6 @@ interface OwnerOrdersTabProps {
     nextStatus: OrderStatus,
     nextPaymentStatus?: PaymentStatus
   ) => Promise<void>;
-  onOpenUpiPayments?: () => void;
-  onConfirmUpiPayment?: (order: KiranaOrder, note: string) => Promise<void>;
-  onRejectUpiPayment?: (order: KiranaOrder, reason: string) => Promise<void>;
   onMarkCodCashCollected?: (order: KiranaOrder) => Promise<void>;
 }
 
@@ -148,9 +144,6 @@ export const OwnerOrdersTab: React.FC<OwnerOrdersTabProps> = ({
   shopOrders,
   updatingOrderId,
   onAdvanceOrder,
-  onOpenUpiPayments,
-  onConfirmUpiPayment,
-  onRejectUpiPayment,
   onMarkCodCashCollected,
 }) => {
   const [statusFilter, setStatusFilter] = useState<OrderFilterTab>('all');
@@ -467,114 +460,31 @@ export const OwnerOrdersTab: React.FC<OwnerOrdersTabProps> = ({
                     ) : isPaidAwaitingShopConfirmation ? (
                       <div className="flex w-full flex-wrap items-center justify-between gap-2">
                         <span className="text-[11px] font-medium text-[#8E5B0C]">
-                          Customer clicked &quot;I have paid&quot; via UPI — check your UPI app/bank statement, then confirm payment received.
+                          UPI payment is unverified. Customer action or UPI app return is not proof; this order stays pending until trusted server-side merchant verification is available.
                         </span>
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() =>
-                              void (onRejectUpiPayment
-                                ? onRejectUpiPayment(
-                                    order,
-                                    'Payment not received in shop UPI statement.'
-                                  )
-                                : onAdvanceOrder(
-                                    order,
-                                    'Cancelled',
-                                    'Payment Rejected'
-                                  ))
-                            }
-                            className="inline-flex items-center gap-1 rounded-lg border border-[#F0CFC2] bg-[#FDF0EB] px-3 py-1.5 text-[11px] font-semibold text-[#B84A27] hover:bg-[#f9e1d8] disabled:opacity-50 cursor-pointer"
-                          >
-                            <X className="h-3.5 w-3.5" />
-                            <span>Reject / Not Received</span>
-                          </button>
-                          <button
-                            type="button"
-                            data-testid={`confirm-payment-received-btn-${order.id}`}
-                            disabled={busy}
-                            onClick={() =>
-                              void (onConfirmUpiPayment
-                                ? onConfirmUpiPayment(
-                                    order,
-                                    'Payment received and verified in UPI app'
-                                  )
-                                : onAdvanceOrder(
-                                    order,
-                                    'Order Confirmed',
-                                    'confirmed'
-                                  ))
-                            }
-                            className="inline-flex items-center gap-1 rounded-lg bg-[#236B48] px-3.5 py-1.5 text-[11px] font-semibold text-white hover:bg-[#1B5539] disabled:opacity-50 cursor-pointer"
-                          >
-                            <Check className="h-3.5 w-3.5" />
-                            <span>
-                              {busy ? 'Confirming...' : 'Confirm payment received'}
-                            </span>
-                          </button>
-                        </div>
                       </div>
                     ) : isPendingUpiPayment ? (
                       <div className="flex w-full flex-wrap items-center justify-between gap-2">
                         <span className="text-[11px] font-medium text-[#8E5B0C]">
-                          Pending payment — waiting for customer to complete UPI payment and tap &quot;I have paid&quot;.
+                          Pending UPI payment — only trusted server-side merchant transaction verification can confirm payment.
                         </span>
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() =>
-                              void onAdvanceOrder(order, 'Cancelled', 'Cancelled')
-                            }
-                            className="inline-flex items-center gap-1 rounded-lg border border-[#F0CFC2] bg-[#FDF0EB] px-3 py-1.5 text-[11px] font-semibold text-[#B84A27] hover:bg-[#f9e1d8] disabled:opacity-50 cursor-pointer"
-                          >
-                            <X className="h-3.5 w-3.5" />
-                            <span>Cancel Unpaid</span>
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() =>
-                              void (onConfirmUpiPayment
-                                ? onConfirmUpiPayment(
-                                    order,
-                                    'Payment received and verified in UPI app'
-                                  )
-                                : onAdvanceOrder(
-                                    order,
-                                    'Order Confirmed',
-                                    'confirmed'
-                                  ))
-                            }
-                            className="inline-flex items-center gap-1 rounded-lg bg-[#236B48] px-3.5 py-1.5 text-[11px] font-semibold text-white hover:bg-[#1B5539] disabled:opacity-50 cursor-pointer"
-                          >
-                            <Check className="h-3.5 w-3.5" />
-                            <span>
-                              {busy ? 'Confirming...' : 'Confirm payment received'}
-                            </span>
-                          </button>
-                        </div>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            void onAdvanceOrder(order, 'Cancelled', 'Cancelled')
+                          }
+                          className="inline-flex items-center gap-1 rounded-lg border border-[#F0CFC2] bg-[#FDF0EB] px-3 py-1.5 text-[11px] font-semibold text-[#B84A27] hover:bg-[#f9e1d8] disabled:opacity-50 cursor-pointer"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                          <span>Cancel Unpaid</span>
+                        </button>
                       </div>
                     ) : isAwaitingUpiVerification ? (
                       <div className="flex w-full flex-wrap items-center justify-between gap-2">
                         <span className="text-[11px] font-medium text-[#8E5B0C]">
-                          UPI QR payment submitted (UTR:{' '}
-                          <strong className="font-mono">
-                            {order.utrNumber || order.transactionId || '—'}
-                          </strong>
-                          ) — verify receipt in UPI Payments before packing.
+                          UPI payment reference submitted, but payment remains unverified until trusted server-side merchant transaction verification is available.
                         </span>
-                        {onOpenUpiPayments && (
-                          <button
-                            type="button"
-                            onClick={onOpenUpiPayments}
-                            className="inline-flex items-center gap-1.5 rounded-lg bg-[#236B48] px-3.5 py-1.5 text-[11px] font-semibold text-white hover:bg-[#1B5539] cursor-pointer"
-                          >
-                            <QrCode className="h-3.5 w-3.5" />
-                            <span>Open UPI Verification</span>
-                          </button>
-                        )}
                       </div>
                     ) : isUnpaidLegacyUpi ? (
                       <div className="flex w-full flex-wrap items-center justify-between gap-2">
@@ -592,6 +502,10 @@ export const OwnerOrdersTab: React.FC<OwnerOrdersTabProps> = ({
                           <X className="h-3.5 w-3.5" />
                           <span>Dismiss Unpaid Order</span>
                         </button>
+                      </div>
+                    ) : order.paymentMethod === 'UPI' && !isPaidOrVerified ? (
+                      <div className="rounded-xl bg-[#FEF9EE] px-3 py-2 text-[11px] text-[#8E5B0C]">
+                        UPI payment is not verified. Order actions remain unavailable until trusted server-side merchant transaction verification is available.
                       </div>
                     ) : (
                       <>

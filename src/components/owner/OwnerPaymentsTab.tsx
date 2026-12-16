@@ -32,10 +32,7 @@ interface OwnerPaymentsTabProps {
   isPendingSync?: boolean;
   shopOrders: KiranaOrder[];
   savingMerchantUpi: boolean;
-  processingOrderId: string | null;
   onSaveMerchantUpi: (upiId: string, merchantName: string) => Promise<void>;
-  onVerifyUpiPayment: (order: KiranaOrder, note: string) => Promise<void>;
-  onRejectUpiPayment: (order: KiranaOrder, reason: string) => Promise<void>;
 }
 
 export const OwnerPaymentsTab: React.FC<OwnerPaymentsTabProps> = ({
@@ -45,10 +42,7 @@ export const OwnerPaymentsTab: React.FC<OwnerPaymentsTabProps> = ({
   isPendingSync = false,
   shopOrders,
   savingMerchantUpi,
-  processingOrderId,
   onSaveMerchantUpi,
-  onVerifyUpiPayment,
-  onRejectUpiPayment,
 }) => {
   // Merchant UPI Config form state
   const [upiIdInput, setUpiIdInput] = useState(merchantUpiId);
@@ -65,7 +59,6 @@ export const OwnerPaymentsTab: React.FC<OwnerPaymentsTabProps> = ({
   // Queue filter, search, per-order note & proof lightbox
   const [activeTab, setActiveTab] = useState<UpiFilterTab>('awaiting');
   const [searchQuery, setSearchQuery] = useState('');
-  const [noteByOrder, setNoteByOrder] = useState<Record<string, string>>({});
   const [copiedUtrId, setCopiedUtrId] = useState<string | null>(null);
   const [lightboxProof, setLightboxProof] = useState<{
     url: string;
@@ -174,6 +167,8 @@ export const OwnerPaymentsTab: React.FC<OwnerPaymentsTabProps> = ({
       if (
         o.paymentStatus === 'Awaiting Verification' ||
         o.status === 'Awaiting Payment Verification' ||
+        o.paymentStatus === 'pending' ||
+        o.status === 'Pending payment' ||
         o.status === 'Paid - awaiting shop confirmation' ||
         o.paymentStatus === 'paid_by_customer' ||
         o.paymentStatus === 'Paid - awaiting shop confirmation'
@@ -214,6 +209,8 @@ export const OwnerPaymentsTab: React.FC<OwnerPaymentsTabProps> = ({
       const isAwaiting =
         o.paymentStatus === 'Awaiting Verification' ||
         o.status === 'Awaiting Payment Verification' ||
+        o.paymentStatus === 'pending' ||
+        o.status === 'Pending payment' ||
         o.status === 'Paid - awaiting shop confirmation' ||
         o.paymentStatus === 'paid_by_customer' ||
         o.paymentStatus === 'Paid - awaiting shop confirmation';
@@ -509,12 +506,12 @@ export const OwnerPaymentsTab: React.FC<OwnerPaymentsTabProps> = ({
             <ShieldCheck className="mx-auto h-8 w-8 text-[#9EA29A]" />
             <h4 className="font-display mt-3 text-base font-semibold text-[#1F241F]">
               {activeTab === 'awaiting'
-                ? 'No UPI payments awaiting verification'
+                ? 'No pending UPI payments'
                 : 'No UPI payment records in this view'}
             </h4>
             <p className="mt-1 text-xs text-[#646962]">
-              Customer UPI QR submissions with UTR reference numbers appear here
-              in real time.
+              Pending UPI orders and transaction records appear here in real
+              time. Payments are never confirmed from a client-side action.
             </p>
           </div>
         ) : (
@@ -523,6 +520,8 @@ export const OwnerPaymentsTab: React.FC<OwnerPaymentsTabProps> = ({
               const isAwaiting =
                 order.paymentStatus === 'Awaiting Verification' ||
                 order.status === 'Awaiting Payment Verification' ||
+                order.paymentStatus === 'pending' ||
+                order.status === 'Pending payment' ||
                 order.status === 'Paid - awaiting shop confirmation' ||
                 order.paymentStatus === 'paid_by_customer' ||
                 order.paymentStatus === 'Paid - awaiting shop confirmation';
@@ -541,9 +540,6 @@ export const OwnerPaymentsTab: React.FC<OwnerPaymentsTabProps> = ({
                 order.paymentStatus === 'failed' ||
                 order.paymentStatus === 'Failed';
               const utrValue = order.utrNumber || order.transactionId || '—';
-              const busy = processingOrderId === order.id;
-              const noteDraft = noteByOrder[order.id] ?? '';
-
               return (
                 <div
                   key={order.id}
@@ -702,68 +698,14 @@ export const OwnerPaymentsTab: React.FC<OwnerPaymentsTabProps> = ({
                     </div>
                   </div>
 
-                  {/* Manual Admin Verification / Rejection Actions */}
+                  {/* UPI status remains pending until trusted server verification is configured. */}
                   {isAwaiting ? (
-                    <div className="flex flex-col gap-2.5 border-t border-[#F2EDE3] pt-3 sm:flex-row sm:items-center sm:justify-between">
-                      <input
-                        type="text"
-                        value={noteDraft}
-                        onChange={(e) =>
-                          setNoteByOrder((prev) => ({
-                            ...prev,
-                            [order.id]: e.target.value,
-                          }))
-                        }
-                        placeholder="Optional verification note or rejection reason..."
-                        maxLength={200}
-                        className="flex-1 rounded-xl border border-[#E5DFD3] bg-[#FCFBF7] px-3 py-2 text-xs text-[#1F241F] focus:border-[#236B48] focus:bg-white focus:outline-none"
-                      />
-
-                      <div className="flex flex-wrap items-center gap-2 shrink-0">
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() =>
-                            void onRejectUpiPayment(
-                              order,
-                              noteDraft.trim() ||
-                                'Payment not received in shop UPI statement.'
-                            )
-                          }
-                          className="inline-flex items-center gap-1.5 rounded-xl border border-[#F0CFC2] bg-[#FDF0EB] px-3.5 py-2 text-xs font-semibold text-[#B84A27] hover:bg-[#f9e1d8] disabled:opacity-50 cursor-pointer"
-                        >
-                          <XCircle className="h-3.5 w-3.5" />
-                          <span>Reject Payment</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() =>
-                            void onVerifyUpiPayment(
-                              order,
-                              noteDraft.trim() ||
-                                'Payment received and verified in UPI app'
-                            )
-                          }
-                          className="inline-flex items-center gap-1.5 rounded-xl bg-[#236B48] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1B5539] disabled:opacity-50 cursor-pointer"
-                        >
-                          {busy ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <CheckCircle2 className="h-3.5 w-3.5" />
-                          )}
-                          <span>
-                            {busy
-                              ? 'Processing...'
-                              : 'Confirm payment received'}
-                          </span>
-                        </button>
-                      </div>
+                    <div className="rounded-xl border-t border-[#F2EDE3] bg-[#FEF9EE] px-3 py-2 text-[11px] text-[#8E5B0C]">
+                      This payment remains unverified. Owner-side confirmation is disabled; only trusted server-side merchant transaction verification can mark it paid.
                     </div>
                   ) : isPendingPayment ? (
                     <div className="rounded-xl bg-[#FEF9EE] px-3 py-2 text-[11px] text-[#8E5B0C]">
-                      Customer is completing UPI payment. Waiting for them to tap &quot;I have paid&quot;.
+                      Payment is pending. App launches and customer claims are not proof of payment.
                     </div>
                   ) : (
                     /* Verification Audit Trail */

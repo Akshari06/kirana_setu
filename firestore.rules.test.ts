@@ -1,6 +1,6 @@
 /**
  * KiranaSetu Firestore Security Rules Test Matrix (Specification Reference)
- * Maps all 12 adversarial attack vectors from security_spec.md to expected rule denials.
+ * Maps adversarial attack vectors from security_spec.md to expected rule denials.
  */
 export interface SecurityTestCase {
   id: string;
@@ -107,5 +107,21 @@ export const FIRESTORE_SECURITY_TEST_CASES: SecurityTestCase[] = [
     path: '/orders/order-1',
     expected: 'DENY',
     reason: 'Order history is immutable and cannot be deleted',
+  },
+  {
+    id: 'T13',
+    actor: 'customerA',
+    operation: 'update',
+    path: '/orders/pending-upi-order',
+    expected: 'DENY',
+    reason: 'A customer cannot submit a payment claim as payment verification',
+  },
+  {
+    id: 'T14',
+    actor: 'ownerMalgudi',
+    operation: 'update',
+    path: '/orders/pending-upi-order',
+    expected: 'DENY',
+    reason: 'Client-side shop accounts cannot confirm UPI payment without trusted server verification',
   },
 ];

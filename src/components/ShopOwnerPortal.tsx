@@ -59,7 +59,6 @@ import {
   markCodOrderCashCollected,
   PdfImportSummary,
   receiveStockArrival,
-  rejectShopUpiPayment,
   restoreDeletedShopProduct,
   updateShopDeliveryRadius,
   updateShopMerchantUpiConfig,
@@ -67,7 +66,6 @@ import {
   updateShopTimingsAndStatus,
   upsertShopCostPrice,
   upsertShopInventoryItem,
-  verifyShopUpiPayment,
 } from '../services/kiranaDb';
 import { formatFirestoreErrorForUi } from '../firebase';
 import {
@@ -203,6 +201,8 @@ export const ShopOwnerPortal: React.FC<ShopOwnerPortalProps> = ({
           o.paymentMethod === 'UPI' &&
           (o.paymentStatus === 'Awaiting Verification' ||
             o.status === 'Awaiting Payment Verification' ||
+            o.paymentStatus === 'pending' ||
+            o.status === 'Pending payment' ||
             o.status === 'Paid - awaiting shop confirmation' ||
             o.paymentStatus === 'paid_by_customer' ||
             o.paymentStatus === 'Paid - awaiting shop confirmation')
@@ -713,50 +713,6 @@ export const ShopOwnerPortal: React.FC<ShopOwnerPortalProps> = ({
       throw new Error(msg);
     } finally {
       setSavingShopTimings(false);
-    }
-  };
-
-  const handleVerifyUpiPayment = async (order: KiranaOrder, note: string) => {
-    if (!user) return;
-    setUpdatingOrderId(order.id);
-    setPortalError(null);
-    try {
-      await verifyShopUpiPayment(
-        order,
-        user.uid,
-        ownerAccount.name || user.displayName || 'Shop Owner',
-        note
-      );
-      onNotify(
-        `Verified UPI payment for Order ${order.orderNumber} — Order Confirmed`
-      );
-    } catch (err) {
-      setPortalError(
-        formatFirestoreErrorForUi(err, 'Could not verify UPI payment.')
-      );
-    } finally {
-      setUpdatingOrderId(null);
-    }
-  };
-
-  const handleRejectUpiPayment = async (order: KiranaOrder, reason: string) => {
-    if (!user) return;
-    setUpdatingOrderId(order.id);
-    setPortalError(null);
-    try {
-      await rejectShopUpiPayment(
-        order,
-        user.uid,
-        ownerAccount.name || user.displayName || 'Shop Owner',
-        reason
-      );
-      onNotify(`Rejected UPI payment for Order ${order.orderNumber}`);
-    } catch (err) {
-      setPortalError(
-        formatFirestoreErrorForUi(err, 'Could not reject UPI payment.')
-      );
-    } finally {
-      setUpdatingOrderId(null);
     }
   };
 
@@ -1314,9 +1270,6 @@ export const ShopOwnerPortal: React.FC<ShopOwnerPortalProps> = ({
                   shopOrders={shopOrders}
                   updatingOrderId={updatingOrderId}
                   onAdvanceOrder={handleAdvanceOrder}
-                  onOpenUpiPayments={() => setActiveSection('payments')}
-                  onConfirmUpiPayment={handleVerifyUpiPayment}
-                  onRejectUpiPayment={handleRejectUpiPayment}
                   onMarkCodCashCollected={handleMarkCodCashCollected}
                 />
               )}
@@ -1329,10 +1282,7 @@ export const ShopOwnerPortal: React.FC<ShopOwnerPortalProps> = ({
                   isPendingSync={Boolean(ownedShopDoc?.hasPendingWrites)}
                   shopOrders={shopOrders}
                   savingMerchantUpi={savingMerchantUpi}
-                  processingOrderId={updatingOrderId}
                   onSaveMerchantUpi={handleSaveMerchantUpi}
-                  onVerifyUpiPayment={handleVerifyUpiPayment}
-                  onRejectUpiPayment={handleRejectUpiPayment}
                 />
               )}
 

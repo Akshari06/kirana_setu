@@ -2150,8 +2150,8 @@ export default function App() {
                       paymentStatus === 'Payment Verified'
                     ? 'Payment verified and order confirmed!'
                     : lang === 'kn'
-                      ? 'ಪಾವತಿ ಪರಿಶೀಲನೆಗೆ ಕಳುಹಿಸಲಾಗಿದೆ'
-                      : 'Awaiting shop verification — not marked Paid until confirmed'
+                          ? 'ಪಾವತಿ ವಿಶ್ವಾಸಾರ್ಹ ವ್ಯಾಪಾರಿ ಪರಿಶೀಲನೆಗಾಗಿ ಬಾಕಿಯಿದೆ'
+                          : 'Payment remains pending until trusted merchant transaction verification.'
           );
         }}
         onDismissLastOrder={() => {

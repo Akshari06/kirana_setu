@@ -315,17 +315,7 @@ export function launchUpiDeepLinkWithDetection(
   }, 1800);
 
   if (!options.skipNavigation) {
-    try {
-      const anchor = document.createElement('a');
-      anchor.href = deepLink;
-      anchor.rel = 'noopener noreferrer';
-      anchor.style.display = 'none';
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
-    } catch {
-      window.location.href = deepLink;
-    }
+    window.location.href = deepLink;
   }
 
   return { deepLink, cleanup };

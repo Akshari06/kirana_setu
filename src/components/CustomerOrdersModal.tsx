@@ -37,8 +37,6 @@ import {
 import {
   cancelPendingUpiOrder,
   fetchLatestOrderStatusFromServer,
-  markUpiOrderAsPaid,
-  markUpiOrderPaymentFailed,
   retryPendingUpiOrder,
 } from '../services/kiranaDb';
 import { formatFirestoreErrorForUi } from '../firebase';
@@ -115,17 +113,23 @@ function getDisplayStatusLabel(order: KiranaOrder, lang: Language): string {
       : 'Awaiting Shop Verification';
   }
   if (
-    order.status === 'Payment Verified' ||
-    order.paymentStatus === 'confirmed'
+    (order.status === 'Delivered' || order.status === 'Completed') &&
+    !isUpiOrder(order) &&
+    order.paymentStatus === 'Paid'
+  ) {
+    return lang === 'kn'
+      ? 'ವಿತರಿಸಲಾಗಿದೆ • ನಗದು ಸಂಗ್ರಹಿಸಲಾಗಿದೆ'
+      : 'Delivered • Payment Collected';
+  }
+  if (
+    order.paymentStatus === 'confirmed' ||
+    order.paymentStatus === 'Payment Verified' ||
+    order.paymentStatus === 'Paid' ||
+    order.paymentStatus === 'Successful'
   ) {
     return lang === 'kn' ? 'ಪಾವತಿ ದೃಢಪಟ್ಟಿದೆ' : 'Payment Verified';
   }
   if (order.status === 'Delivered' || order.status === 'Completed') {
-    if (!isUpiOrder(order) && order.paymentStatus === 'Paid') {
-      return lang === 'kn'
-        ? 'ವಿತರಿಸಲಾಗಿದೆ • ನಗದು ಸಂಗ್ರಹಿಸಲಾಗಿದೆ'
-        : 'Delivered • Payment Collected';
-    }
     return lang === 'kn' ? 'ವಿತರಿಸಲಾಗಿದೆ' : 'Delivered';
   }
   if (
@@ -149,6 +153,14 @@ function getDisplayStatusLabel(order: KiranaOrder, lang: Language): string {
     return lang === 'kn'
       ? 'ನಿಮ್ಮ ಆರ್ಡರ್ ಸಿದ್ಧಪಡಿಸಲಾಗುತ್ತಿದೆ'
       : 'Preparing Your Order';
+  }
+  if (
+    isUpiOrder(order) &&
+    !['confirmed', 'Payment Verified', 'Paid', 'Successful'].includes(
+      order.paymentStatus
+    )
+  ) {
+    return lang === 'kn' ? 'ಪಾವತಿ ಬಾಕಿಯಿದೆ' : 'Pending payment';
   }
   return lang === 'kn' ? 'ಆರ್ಡರ್ ದೃಢಪಟ್ಟಿದೆ' : 'Order Confirmed';
 }
@@ -202,18 +214,19 @@ function buildOrderTimeline(order: KiranaOrder): {
       },
     ];
 
-    if (
-      order.status === 'Pending payment' ||
-      order.paymentStatus === 'pending' ||
-      order.status === 'Paid - awaiting shop confirmation' ||
-      order.paymentStatus === 'paid_by_customer' ||
-      order.status === 'Awaiting Payment Verification' ||
-      order.status === 'Payment Pending' ||
-      order.paymentStatus === 'Awaiting Verification'
-    ) {
+    const hasVerifiedPayment = [
+      'confirmed',
+      'Payment Verified',
+      'Paid',
+      'Successful',
+    ].includes(order.paymentStatus);
+    if (!hasVerifiedPayment) {
       return { steps, currentIdx: 0, allCompleted: false };
     }
-    if (order.status === 'Payment Verified') {
+    if (
+      order.paymentStatus === 'Payment Verified' ||
+      order.status === 'Payment Verified'
+    ) {
       return { steps, currentIdx: 1, allCompleted: false };
     }
     if (
@@ -379,52 +392,6 @@ export const CustomerOrdersModal: React.FC<CustomerOrdersModalProps> = ({
     };
   }, [isOpen, deviceInfo.isMobile, orders, shopOwnerships, qrByOrderId]);
 
-  const handleMarkOrderPaid = async (orderId: string) => {
-    if (markingPaidOrderId) return;
-    setMarkingPaidOrderId(orderId);
-    setMarkPaidErrorByOrder((prev) => {
-      const next = { ...prev };
-      delete next[orderId];
-      return next;
-    });
-    try {
-      await markUpiOrderAsPaid(orderId);
-    } catch (err) {
-      setMarkPaidErrorByOrder((prev) => ({
-        ...prev,
-        [orderId]: formatFirestoreErrorForUi(
-          err,
-          'Could not update order status. Please try again.'
-        ),
-      }));
-    } finally {
-      setMarkingPaidOrderId(null);
-    }
-  };
-
-  const handleMarkOrderFailed = async (orderId: string) => {
-    if (markingPaidOrderId) return;
-    setMarkingPaidOrderId(orderId);
-    setMarkPaidErrorByOrder((prev) => {
-      const next = { ...prev };
-      delete next[orderId];
-      return next;
-    });
-    try {
-      await markUpiOrderPaymentFailed(orderId);
-    } catch (err) {
-      setMarkPaidErrorByOrder((prev) => ({
-        ...prev,
-        [orderId]: formatFirestoreErrorForUi(
-          err,
-          'Could not update payment status. Please try again.'
-        ),
-      }));
-    } finally {
-      setMarkingPaidOrderId(null);
-    }
-  };
-
   const handleCheckOrderStatus = async (orderId: string) => {
     if (checkingOrderId) return;
     setCheckingOrderId(orderId);
@@ -440,20 +407,21 @@ export const CustomerOrdersModal: React.FC<CustomerOrdersModalProps> = ({
         latest.paymentStatus === 'confirmed' ||
         latest.paymentStatus === 'Payment Verified' ||
         latest.paymentStatus === 'Paid' ||
-        latest.paymentStatus === 'Successful' ||
-        latest.status === 'Order Confirmed' ||
-        latest.status === 'Payment Verified';
+        latest.paymentStatus === 'Successful';
       setStatusNoteByOrder((prev) => ({
         ...prev,
         [orderId]: isVerified
-          ? 'Payment verified and confirmed by shop.'
+          ? 'Payment confirmed by trusted merchant verification.'
           : latest.paymentStatus === 'failed' ||
               latest.status === 'Payment Failed'
             ? 'Payment failed / cancelled — tap any UPI app to retry.'
             : latest.paymentStatus === 'paid_by_customer' ||
                 latest.status === 'Awaiting Payment Verification'
-              ? 'Awaiting shop verification — not marked Paid yet until shop confirms receipt.'
-              : `Current status: ${latest.status}`,
+              ? 'Payment remains unverified. Only trusted server-side merchant transaction verification can confirm this order.'
+              : latest.status === 'Pending payment' ||
+                  latest.paymentStatus === 'pending'
+                ? 'Payment is pending. Opening a UPI app or returning here is not proof of payment.'
+                : `Current status: ${latest.status}`,
       }));
     } catch (err) {
       setMarkPaidErrorByOrder((prev) => ({
@@ -492,6 +460,10 @@ export const CustomerOrdersModal: React.FC<CustomerOrdersModalProps> = ({
     baseUri: string,
     skipNavigation = true
   ) => {
+    window.sessionStorage.setItem(
+      'kiranasetu_pending_upi_order_id',
+      order.id
+    );
     setUpiWarningByOrder((prev) => {
       const next = { ...prev };
       delete next[order.id];
@@ -881,7 +853,7 @@ export const CustomerOrdersModal: React.FC<CustomerOrdersModalProps> = ({
                                   <span>
                                     {isFailedUpi
                                       ? `Payment marked failed or cancelled. Tap any UPI app below or scan the QR to retry ₹${Number(order.grandTotal).toFixed(2)}.`
-                                      : `Tap any UPI app below to pay exact ₹${Number(order.grandTotal).toFixed(2)} directly, then check verification status.`}
+                                      : `Pay exact ₹${Number(order.grandTotal).toFixed(2)} with any UPI app. App launch and return do not confirm payment; trusted merchant verification is required.`}
                                   </span>
                                 </div>
                                 <button
@@ -966,49 +938,20 @@ export const CustomerOrdersModal: React.FC<CustomerOrdersModalProps> = ({
                                 </p>
                               )}
                               <div className="space-y-1.5">
+                                <p className="rounded-md border border-[#EED9B7] bg-white px-2.5 py-2 text-[10.5px] font-medium text-[#7E520B]">
+                                  This order remains pending until trusted server-side merchant transaction verification is available.
+                                </p>
                                 <button
                                   type="button"
                                   disabled={markingPaidOrderId === order.id}
                                   onClick={() =>
-                                    void handleMarkOrderPaid(order.id)
+                                    void handleCancelUnpaidOrder(order.id)
                                   }
-                                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#236B48] px-3 py-2 text-xs font-bold text-white hover:bg-[#1B5539] disabled:opacity-55 cursor-pointer"
+                                  className="inline-flex w-full items-center justify-center gap-1 rounded-lg border border-[#E5DFD3] bg-white px-2.5 py-1.5 text-[11px] font-semibold text-[#4D524C] hover:bg-[#F8F5EE] disabled:opacity-55 cursor-pointer"
                                 >
-                                  {markingPaidOrderId === order.id ? (
-                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                  ) : (
-                                    <CheckCircle2 className="h-3.5 w-3.5" />
-                                  )}
-                                  <span>
-                                    {markingPaidOrderId === order.id
-                                      ? 'Requesting...'
-                                      : 'I completed payment — Request Verification'}
-                                  </span>
+                                  <X className="h-3 w-3" />
+                                  <span>Cancel Order</span>
                                 </button>
-                                <div className="grid grid-cols-2 gap-1.5">
-                                  <button
-                                    type="button"
-                                    disabled={markingPaidOrderId === order.id}
-                                    onClick={() =>
-                                      void handleMarkOrderFailed(order.id)
-                                    }
-                                    className="inline-flex items-center justify-center gap-1 rounded-lg border border-[#F0CFC2] bg-[#FDF0EB] px-2.5 py-1.5 text-[11px] font-semibold text-[#B84A27] hover:bg-[#f9e1d8] disabled:opacity-55 cursor-pointer"
-                                  >
-                                    <AlertTriangle className="h-3 w-3" />
-                                    <span>Payment failed</span>
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={markingPaidOrderId === order.id}
-                                    onClick={() =>
-                                      void handleCancelUnpaidOrder(order.id)
-                                    }
-                                    className="inline-flex items-center justify-center gap-1 rounded-lg border border-[#E5DFD3] bg-white px-2.5 py-1.5 text-[11px] font-semibold text-[#4D524C] hover:bg-[#F8F5EE] disabled:opacity-55 cursor-pointer"
-                                  >
-                                    <X className="h-3 w-3" />
-                                    <span>Cancel Order</span>
-                                  </button>
-                                </div>
                               </div>
                             </div>
                           ) : isPaidAwaitingShop ? (
@@ -1017,7 +960,7 @@ export const CustomerOrdersModal: React.FC<CustomerOrdersModalProps> = ({
                                 <div className="flex items-start gap-2">
                                   <Clock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#A4680D]" />
                                   <span>
-                                    Awaiting shop verification — payment is NOT confirmed as Paid yet until the shop owner verifies receipt in their UPI app.
+                                    Payment remains pending until trusted server-side merchant transaction verification is available.
                                   </span>
                                 </div>
                                 <button

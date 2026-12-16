@@ -14,8 +14,9 @@
 3. **Order Confidentiality & Lifecycle State Machine (`orders/{orderId}`)**
    - Contains customer PII (`customerName`, `customerPhone`, `customerAddress`). Never publicly readable.
    - `get` & `list`: allowed ONLY if `resource.data.customerUid == request.auth.uid` OR `isShopOwner(resource.data.storeId)`.
-   - `create`: allowed ONLY for authenticated users (`isSignedIn()`), with `customerUid == request.auth.uid`, valid phone (`6..24`), valid enums, bounded totals, atomic `/usedUtrs/{utr}` lock for UPI orders, atomic stock deduction for COD orders, and `createdAt == request.time && updatedAt == request.time`.
-   - `update`: allowed ONLY for `isShopOwner(existing().storeId)`, locked on terminal states (`Completed`, `Delivered`, `Cancelled`, `Payment Rejected`, except marking COD cash collected `Pending -> Paid` on a `Delivered` order), with `updatedAt == request.time`.
+   - `create`: allowed ONLY for authenticated users (`isSignedIn()`), with `customerUid == request.auth.uid`, valid phone (`6..24`), valid enums, bounded totals, pending UPI orders with no stock deduction, and atomic stock deduction for COD orders.
+   - UPI confirmation requires trusted server-side merchant transaction verification. Customer and owner clients cannot set a UPI order to paid/confirmed or deduct its stock; without a configured verification integration it remains pending.
+   - `update`: owner clients may advance eligible order lifecycle states without changing an unverified UPI payment state; customers may retry, fail, or cancel their own unpaid UPI orders. Terminal states remain locked (`Completed`, `Delivered`, `Cancelled`, `Payment Rejected`), except marking COD cash collected `Pending -> Paid` on a `Delivered` order.
    - `delete`: forbidden (`false`) to preserve financial audit trail.
 
 4. **Email/Password Role Isolation (`users/{uid}`)**
@@ -29,7 +30,7 @@
    - `get`, `list`, `create`, `update`, `delete` allowed ONLY when `request.auth.uid == uid` (and `list` explicitly asserts `resource.data.uid == request.auth.uid`).
    - `label` must be in `['Home', 'Work', 'Other']`, coordinates bounded (`-90 <= lat <= 90`, `-180 <= lng <= 180`), all strings size-bounded, `uid`/`id`/`createdAt` immutable on update, `updatedAt == request.time`.
 
-## Dirty Dozen Attack Payloads (Must All Be Rejected)
+## Attack Payloads (Must All Be Rejected)
 1. Unauthenticated read of `/orders/{orderId}`, `/users/{uid}`, or `/customers/{uid}/addresses/{addressId}` -> DENIED
 2. Unauthenticated read of `/shops/malgudi-angadi/inventoryCosts/toor-dal` -> DENIED
 3. Rival Shop Owner B attempting to update `/shops/malgudi-angadi/inventory/toor-dal` -> DENIED
@@ -42,3 +43,5 @@
 10. Customer attempting to read/write/delete another user's `/customers/{otherUid}/addresses/{addressId}` or inject out-of-range coordinates (`lat: 999`) -> DENIED
 11. Shop Owner attempting to reopen a `'Completed'` or `'Cancelled'` order -> DENIED
 12. Any user attempting to delete an order, user account, or shop document -> DENIED
+13. Customer attempting to claim a UPI payment was completed -> DENIED
+14. Shop owner client attempting to confirm an unverified UPI payment -> DENIED

@@ -859,7 +859,7 @@ service cloud.firestore {
 
       allow create: if isSignedIn() && isValidId(orderId) && isValidNewOrder(orderId);
 
-      // Strictly Shop Owner or Admin ONLY: Customers can NEVER self-verify UPI payments or mutate order state after placement
+      // Client updates cannot confirm UPI payments; only trusted server code may do so.
       allow update: if isSignedIn()
         && isValidId(orderId)
         && isValidOrderUpdate()
@@ -871,51 +871,41 @@ service cloud.firestore {
         && incoming().grandTotal == existing().grandTotal
         && incoming().createdAt == existing().createdAt
         && (
-          // Action 1: Shop owner verifies or rejects a UPI payment request awaiting verification/confirmation
+          // Action 1: Shop owner advances order lifecycle without verifying UPI payments.
           (
-            existing().paymentMethod == 'UPI'
-            && existing().paymentStatus in [
-              'pending',
-              'paid_by_customer',
-              'failed',
-              'Awaiting Verification',
-              'Paid - awaiting shop confirmation',
-              'Pending payment'
-            ]
-            && existing().status in [
-              'Awaiting Payment Verification',
-              'Paid - awaiting shop confirmation',
-              'Pending payment',
-              'Payment Failed'
-            ]
-            && incoming().verifiedByUid == request.auth.uid
-            && incoming().paymentVerifiedAt == request.time
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'status', 'paymentStatus', 'stockDeducted',
-              'paymentVerifiedAt', 'verifiedByUid', 'verifiedByName',
-              'verificationNote', 'updatedAt'
-            ])
-            && (
-              (
-                incoming().paymentStatus in ['confirmed', 'Payment Verified']
-                && incoming().status == 'Order Confirmed'
-                && incoming().stockDeducted == true
-              )
-              || (
-                incoming().paymentStatus == 'Payment Rejected'
-                && incoming().status == 'Payment Rejected'
-                && incoming().stockDeducted == false
-              )
-            )
-          )
-          // Action 2: Shop owner advances active confirmed orders (non-terminal, not awaiting UTR verification)
-          || (
             existing().status != 'Completed'
             && existing().status != 'Delivered'
             && existing().status != 'Cancelled'
             && existing().status != 'Payment Rejected'
             && existing().status != 'Awaiting Payment Verification'
             && existing().paymentStatus != 'Awaiting Verification'
+            && (
+              existing().paymentMethod != 'UPI'
+              || (
+                (
+                  incoming().paymentStatus == existing().paymentStatus
+                  || (
+                    incoming().status == 'Cancelled'
+                    && incoming().paymentStatus == 'Cancelled'
+                    && existing().stockDeducted == false
+                  )
+                )
+                && incoming().stockDeducted == existing().stockDeducted
+                && (
+                  existing().paymentStatus in [
+                    'confirmed',
+                    'Payment Verified',
+                    'Paid',
+                    'Successful'
+                  ]
+                  || incoming().status in [
+                    'Pending payment',
+                    'Payment Failed',
+                    'Cancelled'
+                  ]
+                )
+              )
+            )
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'paymentStatus', 'stockDeducted', 'updatedAt'])
           )
           // Action 3: Shop owner marks COD cash collected (Paid) on a Delivered COD order
@@ -929,7 +919,7 @@ service cloud.firestore {
           )
         );
 
-      // Customer can ONLY mark their own UPI order as paid_by_customer (unverified), failed, retry pending, or cancel unpaid (NEVER confirmed/Paid)
+      // Customers can retry, mark an attempt failed, or cancel their own unpaid UPI order.
       allow update: if isSignedIn()
         && isValidId(orderId)
         && isValidOrderUpdate()
@@ -946,12 +936,7 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().stockDeducted == existing().stockDeducted
         && (
-          (
-            incoming().status in ['Awaiting Payment Verification', 'Paid - awaiting shop confirmation']
-            && incoming().paymentStatus in ['paid_by_customer', 'Paid - awaiting shop confirmation']
-          )
-          || (
-            incoming().status == 'Payment Failed'
+          (incoming().status == 'Payment Failed'
             && incoming().paymentStatus == 'failed'
           )
           || (
