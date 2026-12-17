@@ -1,0 +1,9 @@
+{
+  "$schema": "https://raw.githubusercontent.com/firebase/firebase-tools/master/schema/firebase-config.json",
+  "firestore": [
+    {
+      "database": "ai-studio-remixremixkirana-85c48633-9d72-4d81-afcf-36a0a419364e",
+      "rules": "firestore.rules"
+    }
+  ]
+}

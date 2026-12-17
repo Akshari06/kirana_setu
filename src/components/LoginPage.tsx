@@ -57,7 +57,6 @@ import {
   getUserAccountDoc,
   RegisteredShopPin,
   registerShopOwnerWithShop,
-  validateCustomerRegistrationOnServer,
 } from '../services/kiranaDb';
 import {
   SelectedShopLocation,
@@ -431,11 +430,11 @@ export const LoginPage: React.FC<LoginPageProps> = ({
     const cleanName = fullName.trim();
     const cleanEmail = email.trim().toLowerCase();
 
-    if (cleanName.length < 2) {
+    if (cleanName.length < 2 || cleanName.length > 100) {
       setErrorMsg(
         lang === 'kn'
           ? 'ದಯವಿಟ್ಟು ನಿಮ್ಮ ಪೂರ್ಣ ಹೆಸರನ್ನು ನಮೂದಿಸಿ (ಕನಿಷ್ಠ 2 ಅಕ್ಷರಗಳು).'
-          : 'Please enter your full name (at least 2 characters).'
+          : 'Please enter your full name (2-100 characters).'
       );
       return;
     }
@@ -537,11 +536,11 @@ export const LoginPage: React.FC<LoginPageProps> = ({
     } else {
       // Customer registration: MANDATORY delivery address + valid Google Maps coordinates
       const cleanCustomerAddr = address.trim();
-      if (cleanCustomerAddr.length < 8) {
+      if (cleanCustomerAddr.length < 8 || cleanCustomerAddr.length > 240) {
         setErrorMsg(
           lang === 'kn'
             ? 'ಗ್ರಾಹಕ ನೋಂದಣಿಗೆ ಸಂಪೂರ್ಣ ವಿತರಣಾ ವಿಳಾಸ ಕಡ್ಡಾಯವಾಗಿದೆ (ಕನಿಷ್ಠ 8 ಅಕ್ಷರಗಳು).'
-            : 'A complete delivery address (at least 8 characters) is mandatory for customer registration.'
+            : 'A complete delivery address (8-240 characters) is mandatory for customer registration.'
         );
         return;
       }
@@ -549,6 +548,10 @@ export const LoginPage: React.FC<LoginPageProps> = ({
         !customerLocation.confirmed ||
         !Number.isFinite(customerLocation.lat) ||
         !Number.isFinite(customerLocation.lng) ||
+        customerLocation.lat < -90 ||
+        customerLocation.lat > 90 ||
+        customerLocation.lng < -180 ||
+        customerLocation.lng > 180 ||
         (Math.abs(customerLocation.lat) < 0.0001 &&
           Math.abs(customerLocation.lng) < 0.0001)
       ) {
@@ -577,21 +580,6 @@ export const LoginPage: React.FC<LoginPageProps> = ({
           setErrorMsg(
             dupPreCheck.reason ||
               `A shop matching "${dupPreCheck.matchedShopName || shopName.trim()}" is already registered on KiranaSetu.`
-          );
-          setBusy(false);
-          return;
-        }
-      } else if (selectedRole === 'customer') {
-        const customerCheck = await validateCustomerRegistrationOnServer({
-          fullName: cleanName,
-          address: address.trim(),
-          lat: customerLocation.lat,
-          lng: customerLocation.lng,
-        });
-        if (!customerCheck.valid) {
-          setErrorMsg(
-            customerCheck.error ||
-              'A valid delivery address and map location are mandatory for customer registration.'
           );
           setBusy(false);
           return;
@@ -1154,6 +1142,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                         autoComplete="name"
                         value={fullName}
                         onChange={(e) => setFullName(e.target.value)}
+                        maxLength={100}
                         placeholder={
                           isOwnerSelected
                             ? 'e.g. Ramesh Kulkarni'
@@ -1949,6 +1938,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                             onChange={(e) => setAddress(e.target.value)}
                             required
                             minLength={8}
+                            maxLength={240}
                             placeholder="e.g. #42, 4th Main, Gandhi Bazaar, Shivamogga"
                             className="w-full pl-10 pr-4 py-2.5 rounded-xl bg-white border border-[#DCE6DF] text-sm text-[#1F241F] placeholder:text-[#5F645E]/55 focus:outline-none focus:border-[#236B48]"
                           />

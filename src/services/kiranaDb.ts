@@ -1533,39 +1533,6 @@ export async function fetchRegisteredShopLocations(): Promise<RegisteredShopPin[
   }
 }
 
-/**
- * Validates mandatory customer name, complete delivery address, and coordinates on the backend.
- */
-export async function validateCustomerRegistrationOnServer(payload: {
-  fullName: string;
-  address: string;
-  lat: number;
-  lng: number;
-}): Promise<{ valid: boolean; error?: string }> {
-  try {
-    const res = await fetch('/api/customers/validate-registration', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    const data = (await res.json().catch(() => ({}))) as {
-      valid?: boolean;
-      error?: string;
-    };
-    if (!res.ok || data.valid !== true) {
-      return {
-        valid: false,
-        error:
-          data.error ||
-          'Please select a valid delivery address and map pin before registering.',
-      };
-    }
-    return { valid: true };
-  } catch {
-    return { valid: true };
-  }
-}
-
 export interface BasketRevalidationItemResult {
   productId: string;
   requestedQty: number;
