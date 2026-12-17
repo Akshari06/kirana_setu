@@ -8,8 +8,6 @@ import {
   useMap,
   useMapsLibrary,
 } from '@vis.gl/react-google-maps';
-import L from 'leaflet';
-import 'leaflet/dist/leaflet.css';
 import {
   AlertCircle,
   CheckCircle2,
@@ -115,136 +113,13 @@ const GooglePickerHelper: React.FC<CameraSyncProps> = ({
   return null;
 };
 
-interface LeafletFallbackPickerProps {
-  lat: number;
-  lng: number;
-  recenterTrigger: number;
-  onPickCoords: (lat: number, lng: number) => void;
-  existingShops?: RegisteredShopPin[];
-  mode: 'shop' | 'customer';
-}
-
-const LeafletFallbackPicker: React.FC<LeafletFallbackPickerProps> = ({
-  lat,
-  lng,
-  recenterTrigger,
-  onPickCoords,
-  existingShops = [],
-  mode,
-}) => {
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const mapRef = useRef<L.Map | null>(null);
-  const markerRef = useRef<L.Marker | null>(null);
-  const existingLayerRef = useRef<L.LayerGroup | null>(null);
-  const onPickRef = useRef(onPickCoords);
-  onPickRef.current = onPickCoords;
-
-  useEffect(() => {
-    const el = containerRef.current;
-    if (!el || mapRef.current) return;
-
-    const map = L.map(el, {
-      center: [lat, lng],
-      zoom: 15,
-      zoomControl: true,
-    });
-
-    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      attribution: '&copy; OpenStreetMap contributors',
-      maxZoom: 19,
-    }).addTo(map);
-
-    const existingLayer = L.layerGroup().addTo(map);
-    existingLayerRef.current = existingLayer;
-
-    const pinIcon = L.divIcon({
-      className: 'kiranasetu-shop-pin',
-      html: `<div style="width:30px;height:30px;border-radius:9999px;background:#236B48;border:3px solid #ffffff;box-shadow:0 4px 12px rgba(0,0,0,0.32);display:flex;align-items:center;justify-content:center;color:#fff;font-size:13px;font-weight:700;">${mode === 'customer' ? '●' : '★'}</div>`,
-      iconSize: [30, 30],
-      iconAnchor: [15, 15],
-    });
-
-    const marker = L.marker([lat, lng], {
-      icon: pinIcon,
-      draggable: true,
-      zIndexOffset: 500,
-    }).addTo(map);
-
-    marker.on('dragend', () => {
-      const pos = marker.getLatLng();
-      onPickRef.current(
-        Number(pos.lat.toFixed(6)),
-        Number(pos.lng.toFixed(6))
-      );
-    });
-
-    map.on('click', (e: L.LeafletMouseEvent) => {
-      const nextLat = Number(e.latlng.lat.toFixed(6));
-      const nextLng = Number(e.latlng.lng.toFixed(6));
-      marker.setLatLng([nextLat, nextLng]);
-      onPickRef.current(nextLat, nextLng);
-    });
-
-    mapRef.current = map;
-    markerRef.current = marker;
-
-    const timer = window.setTimeout(() => {
-      map.invalidateSize();
-    }, 150);
-
-    return () => {
-      window.clearTimeout(timer);
-      map.remove();
-      mapRef.current = null;
-      markerRef.current = null;
-      existingLayerRef.current = null;
-    };
-  }, [mode]);
-
-  useEffect(() => {
-    const layer = existingLayerRef.current;
-    if (!layer) return;
-    layer.clearLayers();
-    for (const shop of existingShops) {
-      const shopIcon = L.divIcon({
-        className: 'kiranasetu-existing-shop-pin',
-        html: `<div style="width:22px;height:22px;border-radius:8px;background:#375CA8;border:2px solid #ffffff;box-shadow:0 2px 6px rgba(0,0,0,0.28);display:flex;align-items:center;justify-content:center;color:#fff;font-size:10px;font-weight:700;">S</div>`,
-        iconSize: [22, 22],
-        iconAnchor: [11, 11],
-      });
-      const m = L.marker([shop.lat, shop.lng], { icon: shopIcon });
-      const popupEl = document.createElement('div');
-      popupEl.style.fontSize = '11px';
-      const titleEl = document.createElement('strong');
-      titleEl.textContent = shop.nameEn;
-      const areaEl = document.createElement('div');
-      areaEl.textContent = shop.areaEn || 'Registered KiranaSetu Shop';
-      popupEl.appendChild(titleEl);
-      popupEl.appendChild(areaEl);
-      m.bindPopup(popupEl);
-      m.addTo(layer);
-    }
-  }, [existingShops]);
-
-  useEffect(() => {
-    if (markerRef.current) {
-      markerRef.current.setLatLng([lat, lng]);
-    }
-    if (mapRef.current && recenterTrigger > 0) {
-      mapRef.current.setView([lat, lng], Math.max(mapRef.current.getZoom(), 16));
-    }
-  }, [lat, lng, recenterTrigger]);
-
-  return <div ref={containerRef} className="h-full w-full" />;
-};
-
 const ShopLocationMapPickerInner: React.FC<
-  ShopLocationMapPickerProps & { useGoogleMap: boolean }
+  ShopLocationMapPickerProps & { mapUnavailable: boolean }
 > = ({
   lang,
   value,
   onChange,
-  useGoogleMap,
+  mapUnavailable,
   mode = 'shop',
   existingShops = [],
   autoDetectOnMount = false,
@@ -480,7 +355,7 @@ const ShopLocationMapPickerInner: React.FC<
   const nearbyScanKey = `${quantizedScanLat},${quantizedScanLng},${quantizedRadius},${scanNonce}`;
 
   useEffect(() => {
-    if (mode !== 'shop' || !useGoogleMap || !placesLib) return;
+    if (mode !== 'shop' || mapUnavailable || !placesLib) return;
     if (lastNearbyScanKeyRef.current === nearbyScanKey) return;
 
     let cancelled = false;
@@ -517,7 +392,7 @@ const ShopLocationMapPickerInner: React.FC<
     };
   }, [
     mode,
-    useGoogleMap,
+    mapUnavailable,
     placesLib,
     nearbyScanKey,
     quantizedScanLat,
@@ -1002,7 +877,18 @@ const ShopLocationMapPickerInner: React.FC<
           isCustomerMode ? 'h-60' : 'h-72'
         }`}
       >
-        {useGoogleMap ? (
+        {mapUnavailable ? (
+          <div
+            role="alert"
+            className="flex h-full w-full items-center justify-center bg-[#F8FBF9] px-5 text-center"
+          >
+            <p className="max-w-sm text-xs leading-relaxed text-[#8E5611]">
+              {lang === 'kn'
+                ? 'ಗೂಗಲ್ ನಕ್ಷೆ ಲಭ್ಯವಿಲ್ಲ. ಈ ವೆಬ್‌ಸೈಟ್‌ಗೆ ಅನುಮತಿಸಲಾದ Google Maps API ಕೀ ಮತ್ತು Maps JavaScript API ಸಕ್ರಿಯವಾಗಿದೆಯೇ ಎಂದು ಪರಿಶೀಲಿಸಿ.'
+                : 'Google Maps is unavailable. Check the Maps API key, enabled Maps JavaScript API, and allowed website referrers.'}
+            </p>
+          </div>
+        ) : (
           <GoogleMap
             mapId="DEMO_MAP_ID"
             internalUsageAttributionIds={GOOGLE_MAPS_ATTRIBUTION_IDS}
@@ -1242,19 +1128,10 @@ const ShopLocationMapPickerInner: React.FC<
               </div>
             </AdvancedMarker>
           </GoogleMap>
-        ) : (
-          <LeafletFallbackPicker
-            lat={value.lat}
-            lng={value.lng}
-            recenterTrigger={recenterTrigger}
-            onPickCoords={handlePinPick}
-            existingShops={isCustomerMode ? [] : existingShops}
-            mode={mode}
-          />
         )}
 
         {/* Quick "Scan This Area" floating action in Shop Mode so owners can explore any neighborhood */}
-        {!isCustomerMode && useGoogleMap && placesLib && (
+        {!isCustomerMode && !mapUnavailable && placesLib && (
           <button
             type="button"
             onClick={handleScanVisibleArea}
@@ -1381,22 +1258,19 @@ const ShopLocationMapPickerInner: React.FC<
 export const ShopLocationMapPicker: React.FC<ShopLocationMapPickerProps> = (
   props
 ) => {
-  const [googleUnavailable, setGoogleUnavailable] = useState(
+  const [mapUnavailable, setMapUnavailable] = useState(
     !GOOGLE_MAPS_API_KEY
   );
 
   useEffect(() => {
-    if (!GOOGLE_MAPS_API_KEY) {
-      setGoogleUnavailable(true);
-      return;
-    }
+    if (!GOOGLE_MAPS_API_KEY) return;
     const w = window as unknown as { gm_authFailure?: () => void };
     const prevAuthFailure = w.gm_authFailure;
     w.gm_authFailure = () => {
-      setGoogleUnavailable(true);
+      setMapUnavailable(true);
       prevAuthFailure?.();
     };
-    const onQuota = () => setGoogleUnavailable(true);
+    const onQuota = () => setMapUnavailable(true);
     window.addEventListener('gmp-quota-exceeded', onQuota);
     return () => {
       w.gm_authFailure = prevAuthFailure;
@@ -1404,12 +1278,22 @@ export const ShopLocationMapPicker: React.FC<ShopLocationMapPickerProps> = (
     };
   }, []);
 
-  if (googleUnavailable || !GOOGLE_MAPS_API_KEY) {
-    return <ShopLocationMapPickerInner {...props} useGoogleMap={false} />;
+  if (props.insideApiProvider) {
+    return (
+      <ShopLocationMapPickerInner
+        {...props}
+        mapUnavailable={mapUnavailable}
+      />
+    );
   }
 
-  if (props.insideApiProvider) {
-    return <ShopLocationMapPickerInner {...props} useGoogleMap />;
+  if (!GOOGLE_MAPS_API_KEY) {
+    return (
+      <ShopLocationMapPickerInner
+        {...props}
+        mapUnavailable
+      />
+    );
   }
 
   return (
@@ -1417,9 +1301,12 @@ export const ShopLocationMapPicker: React.FC<ShopLocationMapPickerProps> = (
       apiKey={GOOGLE_MAPS_API_KEY}
       region="IN"
       language={props.lang === 'kn' ? 'kn' : 'en'}
-      onError={() => setGoogleUnavailable(true)}
+      onError={() => setMapUnavailable(true)}
     >
-      <ShopLocationMapPickerInner {...props} useGoogleMap />
+      <ShopLocationMapPickerInner
+        {...props}
+        mapUnavailable={mapUnavailable}
+      />
     </APIProvider>
   );
 };
