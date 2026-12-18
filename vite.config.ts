@@ -10,7 +10,7 @@ const rootDir = path.dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig(() => {
   return {
-    base: '/kirana_setu/',
+    base: '/',
 
     plugins: [
       react(),
