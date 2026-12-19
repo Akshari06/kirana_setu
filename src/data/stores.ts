@@ -302,6 +302,7 @@ export interface ShopMetaSource {
   closingTime?: string;
   approved?: boolean;
   verificationStatus?: 'approved' | 'pending' | 'rejected';
+  removedFromWebsite?: boolean;
   accentHex?: string;
   washHex?: string;
   borderHex?: string;
@@ -394,9 +395,9 @@ export function getStoreMeta(
 export function buildMergedStores(
   ownerships?: Partial<Record<StoreId, ShopMetaSource>>
 ): StoreInfo[] {
-  const result: StoreInfo[] = BUILTIN_STORES.map((b) =>
-    getStoreMeta(b.id, ownerships)
-  );
+  const result: StoreInfo[] = BUILTIN_STORES.filter(
+    (b) => ownerships?.[b.id]?.removedFromWebsite !== true
+  ).map((b) => getStoreMeta(b.id, ownerships));
   if (!ownerships) return result;
 
   const extraIds = Object.keys(ownerships)
@@ -406,6 +407,7 @@ export function buildMergedStores(
   for (const sid of extraIds) {
     const doc = ownerships[sid];
     if (!doc) continue;
+    if (doc.removedFromWebsite === true) continue;
     const isApproved =
       doc.approved !== false && doc.verificationStatus !== 'rejected' && doc.verificationStatus !== 'pending';
     if (!isApproved) continue;

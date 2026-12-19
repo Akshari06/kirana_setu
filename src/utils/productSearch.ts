@@ -501,3 +501,90 @@ export function searchProductsByIdentity(
 
   return scored.sort((a, b) => b.score - a.score).map((s) => s.product);
 }
+
+/**
+ * Strictly resolves ONLY the exact same asked product under its canonical identity
+ * or another name/alias (English, Kannada, Hindi, or identityTerms).
+ * Never matches by broad category, subcategory, or loose keyword overlap.
+ */
+export function resolveStrictSameProducts(
+  products: Product[],
+  rawQuery: string
+): Product[] {
+  const q = normalizeQuery(rawQuery);
+  if (!q || q.length < 2) return [];
+
+  // 1. Canonical exact identity resolution (handles regional/other names like Arhar Dal <-> Toor Dal <-> Togari Bele)
+  const canonicalIds = CANONICAL_IDENTITY_QUERIES[q];
+  if (canonicalIds) {
+    return products.filter((p) => {
+      if (canonicalIds.includes(p.baseIdentity)) return true;
+      return (
+        normalizeQuery(p.nameEn) === q ||
+        normalizeQuery(p.nameKn) === q ||
+        normalizeQuery(p.nameHi) === q ||
+        (p.identityTerms ?? []).some((t) => normalizeQuery(t) === q)
+      );
+    });
+  }
+
+  // 2. Exact match on nameEn, nameKn, nameHi, or identityTerms (other names) ONLY
+  const exactMatches: Product[] = [];
+  const aliasMatches: Product[] = [];
+
+  for (const product of products) {
+    const names = [
+      product.nameEn,
+      product.nameKn,
+      product.nameHi,
+      ...(product.identityTerms ?? []),
+    ]
+      .filter(Boolean)
+      .map(normalizeQuery);
+
+    if (names.some((t) => t === q)) {
+      exactMatches.push(product);
+      continue;
+    }
+
+    // Only match when the full query strictly equals a complete alias/other-name phrase
+    // or all query tokens appear identically inside the product's primary name/identityTerms
+    const qTokens = q.split(' ').filter((t) => t.length >= 2);
+    if (
+      qTokens.length >= 1 &&
+      names.some((t) => {
+        const tTokens = t.split(' ').filter((x) => x.length >= 2);
+        if (tTokens.length === 0) return false;
+        return qTokens.every((qt) => tTokens.includes(qt));
+      })
+    ) {
+      aliasMatches.push(product);
+    }
+  }
+
+  // If we matched an exact/other-name item, also include items sharing that exact same baseIdentity
+  const baseMatches = [...exactMatches, ...aliasMatches];
+  if (baseMatches.length > 0) {
+    const matchedIdentities = new Set(
+      baseMatches
+        .map((p) => (p.baseIdentity || '').trim().toLowerCase())
+        .filter(Boolean)
+    );
+    if (matchedIdentities.size === 1) {
+      const onlyIdentity = Array.from(matchedIdentities)[0];
+      const expanded = products.filter(
+        (p) => (p.baseIdentity || '').trim().toLowerCase() === onlyIdentity
+      );
+      if (expanded.length > 0) {
+        // Put direct matches first, then same-baseIdentity variants under other names
+        const directIds = new Set(baseMatches.map((p) => p.id));
+        return [
+          ...baseMatches,
+          ...expanded.filter((p) => !directIds.has(p.id)),
+        ];
+      }
+    }
+  }
+
+  return baseMatches;
+}

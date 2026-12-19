@@ -1,11 +1,13 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { auth } from '../../firebase';
 import {
   AlertTriangle,
   Check,
   CheckCircle2,
   Edit3,
+  EyeOff,
   FileUp,
+  ImagePlus,
   Loader2,
   PackagePlus,
   PlusCircle,
@@ -13,7 +15,9 @@ import {
   Save,
   Search,
   Sparkles,
+  Store,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import {
@@ -29,6 +33,8 @@ import {
   PdfImportSummary,
 } from '../../services/kiranaDb';
 import {
+  CustomCategoryRecord,
+  Language,
   SellingUnit,
   ShopInventoryRecord,
   ShopProductCostRecord,
@@ -44,6 +50,13 @@ import {
   resolveUnitConfig,
   SELLING_UNIT_OPTIONS,
 } from '../../utils/unitMath';
+import {
+  findCategoryPhotoFallback,
+  findMatchingLibraryImage,
+  fitProductImageToSquareCard,
+  getLanguageDisplayMeta,
+  getProductDisplayName,
+} from '../../utils/productImageAuto';
 import {
   getStockHealthStatus,
   StockAlertGroups,
@@ -91,6 +104,7 @@ const IMAGE_CHOICES = PRODUCTS.slice(0, 30).map((p) => ({
 }));
 
 interface OwnerInventoryTabProps {
+  lang?: Language;
   ownedShopId: StoreId;
   ownedStore: StoreInfo;
   shopCatalog: Product[];
@@ -136,6 +150,12 @@ interface OwnerInventoryTabProps {
     costPrice: number | null;
     expiryDate?: string;
     image: string;
+    categoryMeta?: {
+      nameKn: string;
+      nameHi: string;
+      image: string;
+      isNewCategory: boolean;
+    };
   }) => Promise<void>;
   onImportPdfCatalog: (
     items: ExtractedPdfCatalogProduct[]
@@ -143,14 +163,20 @@ interface OwnerInventoryTabProps {
   onReceiveStock: (product: Product, addBaseQty: number) => Promise<void>;
   onDeleteProduct: (product: Product) => Promise<void>;
   onRestoreDeletedProduct: (productId: string) => Promise<void>;
+  customCategories?: CustomCategoryRecord[];
+  removedFromWebsite?: boolean;
+  savingWebsiteVisibility?: boolean;
+  onToggleShopWebsiteVisibility?: (remove: boolean) => Promise<void>;
 }
 
 export const OwnerInventoryTab: React.FC<OwnerInventoryTabProps> = ({
+  lang = 'en',
   ownedShopId,
   ownedStore,
   shopCatalog,
   shopInventory,
   shopCosts,
+  customCategories = [],
   stockAlerts,
   onSaveInventoryRow,
   onAddNewProduct,
@@ -158,6 +184,9 @@ export const OwnerInventoryTab: React.FC<OwnerInventoryTabProps> = ({
   onReceiveStock,
   onDeleteProduct,
   onRestoreDeletedProduct,
+  removedFromWebsite = false,
+  savingWebsiteVisibility = false,
+  onToggleShopWebsiteVisibility,
 }) => {
   const [stockSearch, setStockSearch] = useState('');
   const [stockFilter, setStockFilter] = useState<
@@ -171,6 +200,7 @@ export const OwnerInventoryTab: React.FC<OwnerInventoryTabProps> = ({
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [confirmDeleteProduct, setConfirmDeleteProduct] =
     useState<Product | null>(null);
+  const [confirmRemoveShop, setConfirmRemoveShop] = useState(false);
 
   // Receive Stock Arrival modal state
   const [arrivalProduct, setArrivalProduct] = useState<Product | null>(null);
@@ -198,45 +228,116 @@ export const OwnerInventoryTab: React.FC<OwnerInventoryTabProps> = ({
     extractedItems: ExtractedPdfCatalogProduct[];
   } | null>(null);
 
-  // Add New Product Form
+  // Add New Product Form (simplified: single active-language name + auto-translation + real product photo)
   const [showAddForm, setShowAddForm] = useState(false);
-  const [newNameEn, setNewNameEn] = useState('');
-  const [newNameKn, setNewNameKn] = useState('');
-  const [newNameHi, setNewNameHi] = useState('');
+  const [newProductName, setNewProductName] = useState('');
+  const [translatedNames, setTranslatedNames] = useState<{
+    nameEn: string;
+    nameKn: string;
+    nameHi: string;
+    searchQuery: string;
+    category?: ProductCategory | null;
+    categoryKn?: string;
+    categoryHi?: string;
+    categoryImageQuery?: string;
+    isNewCategory?: boolean;
+  } | null>(null);
+  const [translatingName, setTranslatingName] = useState(false);
+  const [showMoreNewOptions, setShowMoreNewOptions] = useState(false);
   const [newCategory, setNewCategory] =
     useState<ProductCategory>('Pooja & Staples');
+  const [newCategoryImage, setNewCategoryImage] = useState<string>('');
+  const [generatingCategoryImage, setGeneratingCategoryImage] = useState(false);
+  const [newCategoryIsCustom, setNewCategoryIsCustom] = useState(false);
   const [newSellingUnit, setNewSellingUnit] = useState<SellingUnit>('kg');
   const [newPriceBasis, setNewPriceBasis] = useState('1');
   const [newMinOrder, setNewMinOrder] = useState('0.5');
   const [newStepQty, setNewStepQty] = useState('0.5');
   const [newPrice, setNewPrice] = useState('');
-  const [newCostPrice, setNewCostPrice] = useState('');
   const [newStockDisplay, setNewStockDisplay] = useState('15');
   const [newMinAlertDisplay, setNewMinAlertDisplay] = useState('3');
   const [newExpiry, setNewExpiry] = useState('');
-  const [newImage, setNewImage] = useState(IMAGE_CHOICES[0].path);
+  const [newImage, setNewImage] = useState(() =>
+    findCategoryPhotoFallback('Pooja & Staples')
+  );
+  const [newImageSource, setNewImageSource] = useState<
+    'default' | 'library' | 'photo' | 'category' | 'upload' | 'preset'
+  >('default');
+  const [photoSkipIndex, setPhotoSkipIndex] = useState(0);
+  const [photoTotalMatches, setPhotoTotalMatches] = useState(0);
+  const [uploadingNewImage, setUploadingNewImage] = useState(false);
+  const [generatingNewImage, setGeneratingNewImage] = useState(false);
+  const [newImageStatus, setNewImageStatus] = useState<string | null>(null);
+  const [newImageError, setNewImageError] = useState<string | null>(null);
+  const newProductImageInputRef = useRef<HTMLInputElement | null>(null);
+  const lastLookupKeyRef = useRef<string>('');
+  const lastProductRootRef = useRef<string>('');
+  const lookupSeqRef = useRef<number>(0);
+  const lookupAbortRef = useRef<AbortController | null>(null);
+  const prevLangRef = useRef<Language>(lang);
+  const userPickedCategoryRef = useRef<boolean>(false);
+  const newImageSourceRef = useRef<
+    'default' | 'library' | 'photo' | 'category' | 'upload' | 'preset'
+  >('default');
+  const [autoCategoryApplied, setAutoCategoryApplied] = useState(false);
   const [addingProduct, setAddingProduct] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+
+  useEffect(() => {
+    newImageSourceRef.current = newImageSource;
+  }, [newImageSource]);
 
   const deletedBaseProducts = useMemo(() => {
     return PRODUCTS.filter((p) => shopInventory[p.id]?.deleted);
   }, [shopInventory]);
 
   const categoryOptions = useMemo(() => {
-    const map = new Map<string, string>();
+    const map = new Map<string, { id: 'All' | ProductCategory; labelEn: string; labelKn: string; isNew?: boolean }>();
     for (const c of CATEGORIES) {
-      map.set(c.id, c.labelEn);
+      map.set(c.id.toLowerCase(), { id: c.id, labelEn: c.labelEn, labelKn: c.labelKn });
     }
-    for (const p of shopCatalog) {
-      if (p.category && !map.has(p.category)) {
-        map.set(p.category, p.category);
+    for (const cc of customCategories) {
+      if (cc.nameEn && !map.has(cc.nameEn.toLowerCase())) {
+        map.set(cc.nameEn.toLowerCase(), {
+          id: cc.nameEn as ProductCategory,
+          labelEn: cc.nameEn,
+          labelKn: cc.nameKn || cc.nameEn,
+          isNew: true,
+        });
       }
     }
-    return Array.from(map.entries()).map(([id, labelEn]) => ({
-      id: id as 'All' | ProductCategory,
-      labelEn,
-    }));
-  }, [shopCatalog]);
+    for (const p of shopCatalog) {
+      if (p.category && !map.has(p.category.toLowerCase())) {
+        map.set(p.category.toLowerCase(), {
+          id: p.category,
+          labelEn: p.category,
+          labelKn: p.category,
+        });
+      }
+    }
+    if (
+      translatedNames?.category &&
+      !map.has(String(translatedNames.category).toLowerCase())
+    ) {
+      const catId = String(translatedNames.category);
+      map.set(catId.toLowerCase(), {
+        id: catId as ProductCategory,
+        labelEn: catId,
+        labelKn: translatedNames.categoryKn || catId,
+        isNew: true,
+      });
+    }
+    if (newCategory && !map.has(String(newCategory).toLowerCase())) {
+      const catId = String(newCategory);
+      map.set(catId.toLowerCase(), {
+        id: catId as ProductCategory,
+        labelEn: catId,
+        labelKn: translatedNames?.categoryKn || catId,
+        isNew: true,
+      });
+    }
+    return Array.from(map.values());
+  }, [shopCatalog, customCategories, translatedNames, newCategory]);
 
   const isProductFlaggedForReview = (p: Product, inv?: ShopInventoryRecord) => {
     const effectivePrice = inv && inv.price > 0 ? inv.price : p.price;
@@ -670,12 +771,431 @@ export const OwnerInventoryTab: React.FC<OwnerInventoryTabProps> = ({
     }
   };
 
+  const requestProductTranslation = async (
+    rawName: string,
+    sourceLang: Language,
+    idToken?: string | null,
+    signal?: AbortSignal
+  ): Promise<{
+    nameEn: string;
+    nameKn: string;
+    nameHi: string;
+    searchQuery: string;
+    category: ProductCategory | null;
+    categoryKn: string;
+    categoryHi: string;
+    categoryImageQuery: string;
+    isNewCategory: boolean;
+    translated: boolean;
+  }> => {
+    const clean = rawName.trim().slice(0, 120);
+    const fallback = {
+      nameEn: clean,
+      nameKn: clean,
+      nameHi: clean,
+      searchQuery: clean,
+      category: null,
+      categoryKn: '',
+      categoryHi: '',
+      categoryImageQuery: clean,
+      isNewCategory: false,
+      translated: false,
+    };
+    if (clean.length < 2) return fallback;
+    try {
+      const token = idToken ?? (await auth.currentUser?.getIdToken());
+      if (!token || signal?.aborted) return fallback;
+      const existingCategories = Array.from(
+        new Set([
+          ...CATEGORIES.filter(
+            (c) =>
+              c.id !== 'All' &&
+              c.id !== 'Needs Classification' &&
+              c.id !== 'Needs Review'
+          ).map((c) => String(c.id)),
+          ...customCategories.map((c) => c.nameEn),
+        ])
+      );
+      const res = await fetch('/api/catalog/translate-product-name', {
+        method: 'POST',
+        signal,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          name: clean,
+          sourceLang,
+          existingCategories,
+        }),
+      });
+      if (!res.ok) return fallback;
+      const data = (await res.json()) as {
+        nameEn?: string;
+        nameKn?: string;
+        nameHi?: string;
+        searchQuery?: string;
+        category?: string;
+        categoryKn?: string;
+        categoryHi?: string;
+        categoryImageQuery?: string;
+        isNewCategory?: boolean;
+        translated?: boolean;
+      };
+      const rawCat = typeof data.category === 'string' ? data.category.trim().slice(0, 80) : '';
+      const isHiddenCat =
+        !rawCat ||
+        rawCat === 'All' ||
+        rawCat === 'Needs Classification' ||
+        rawCat === 'Needs Review';
+      const builtInMatch = CATEGORIES.find(
+        (c) =>
+          c.id !== 'All' &&
+          c.id !== 'Needs Classification' &&
+          c.id !== 'Needs Review' &&
+          c.id.toLowerCase() === rawCat.toLowerCase()
+      );
+      const customMatch = customCategories.find(
+        (c) => c.nameEn.toLowerCase() === rawCat.toLowerCase()
+      );
+      const resolvedCat: ProductCategory | null = isHiddenCat
+        ? null
+        : ((builtInMatch?.id || customMatch?.nameEn || rawCat) as ProductCategory);
+      const isNew =
+        !isHiddenCat &&
+        !builtInMatch &&
+        !customMatch &&
+        Boolean(data.isNewCategory ?? true);
+
+      return {
+        nameEn: (data.nameEn || clean).trim().slice(0, 120),
+        nameKn: (data.nameKn || clean).trim().slice(0, 120),
+        nameHi: (data.nameHi || clean).trim().slice(0, 120),
+        searchQuery: (data.searchQuery || data.nameEn || clean).trim().slice(0, 80),
+        category: resolvedCat,
+        categoryKn: (data.categoryKn || builtInMatch?.labelKn || customMatch?.nameKn || rawCat).trim().slice(0, 80),
+        categoryHi: (data.categoryHi || customMatch?.nameHi || rawCat).trim().slice(0, 80),
+        categoryImageQuery: (data.categoryImageQuery || rawCat || clean).trim().slice(0, 60),
+        isNewCategory: isNew,
+        translated: Boolean(data.translated),
+      };
+    } catch {
+      return fallback;
+    }
+  };
+
+  const requestCategoryImage = async (
+    categoryName: string,
+    imageQuery?: string,
+    idToken?: string | null,
+    signal?: AbortSignal
+  ): Promise<string | null> => {
+    const clean = categoryName.trim();
+    if (clean.length < 2) return null;
+    const builtIn = CATEGORIES.find((c) => c.id.toLowerCase() === clean.toLowerCase());
+    if (builtIn?.image) return builtIn.image;
+    const existingCustom = customCategories.find(
+      (c) => c.nameEn.toLowerCase() === clean.toLowerCase() && c.image
+    );
+    if (existingCustom?.image) return existingCustom.image;
+    try {
+      const token = idToken ?? (await auth.currentUser?.getIdToken());
+      if (!token || signal?.aborted) return null;
+      const res = await fetch('/api/catalog/find-category-image', {
+        method: 'POST',
+        signal,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          categoryName: clean,
+          imageQuery: imageQuery || clean,
+        }),
+      });
+      if (!res.ok) return null;
+      const data = (await res.json()) as { imageUrl?: string | null };
+      return data.imageUrl || null;
+    } catch {
+      return null;
+    }
+  };
+
+  const fetchOnlineProductPhoto = async (
+    query: string,
+    category: ProductCategory,
+    skip: number,
+    idToken: string | null,
+    signal: AbortSignal
+  ) => {
+    if (!idToken || signal.aborted) return null;
+    try {
+      const res = await fetch('/api/catalog/find-product-image', {
+        method: 'POST',
+        signal,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({ query, category, skip }),
+      });
+      if (!res.ok) return null;
+      return (await res.json()) as {
+        url?: string | null;
+        matchedName?: string;
+        totalMatches?: number;
+        currentIndex?: number;
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  const handleFindRealProductPhoto = async (
+    rawName: string,
+    options?: { skip?: number; forceOnline?: boolean; category?: ProductCategory }
+  ) => {
+    const cleanName = rawName.trim();
+    if (cleanName.length < 2) return;
+
+    // Cancel any previous in-flight lookup so stale requests don't slow down the backend
+    lookupAbortRef.current?.abort();
+    const controller = new AbortController();
+    lookupAbortRef.current = controller;
+    const seq = ++lookupSeqRef.current;
+    const skip = options?.skip ?? 0;
+
+    const currentSource = newImageSourceRef.current;
+    const skipPhotoSearch =
+      !options?.forceOnline && (currentSource === 'upload' || currentSource === 'preset');
+
+    setGeneratingNewImage(!skipPhotoSearch);
+    setNewImageError(null);
+
+    try {
+      // Reuse already-translated metadata when pressing "Next Photo" for instant switching
+      const reuseExistingTrans =
+        Boolean(options?.forceOnline) &&
+        translatedNames &&
+        (lang === 'kn'
+          ? translatedNames.nameKn === cleanName
+          : translatedNames.nameEn === cleanName);
+
+      if (!reuseExistingTrans) setTranslatingName(true);
+
+      const idToken = (await auth.currentUser?.getIdToken()) ?? null;
+      if (seq !== lookupSeqRef.current || controller.signal.aborted) return;
+
+      // Instant 0ms local library check for English names before hitting the network
+      let earlyLibraryMatch: string | null = null;
+      if (lang === 'en' && skip === 0 && !options?.forceOnline && !skipPhotoSearch) {
+        earlyLibraryMatch = findMatchingLibraryImage(cleanName);
+        if (earlyLibraryMatch) {
+          setNewImage(earlyLibraryMatch);
+          setNewImageSource('library');
+          setPhotoSkipIndex(0);
+          setPhotoTotalMatches(0);
+          setNewImageStatus('Matched product photo.');
+          setGeneratingNewImage(false);
+        }
+      }
+
+      // For English input, start product photo lookup IN PARALLEL with translation/category classification
+      const shouldPrefetchEnglishPhoto =
+        lang === 'en' && !skipPhotoSearch && !earlyLibraryMatch;
+      const earlyPhotoPromise = shouldPrefetchEnglishPhoto
+        ? fetchOnlineProductPhoto(
+            cleanName,
+            options?.category ?? newCategory,
+            skip,
+            idToken,
+            controller.signal
+          )
+        : null;
+
+      // Show English product photo immediately as soon as it arrives (without waiting for translation)
+      let earlyPhotoShown = false;
+      if (earlyPhotoPromise) {
+        void earlyPhotoPromise.then((data) => {
+          if (seq !== lookupSeqRef.current || controller.signal.aborted) return;
+          if (data?.url) {
+            earlyPhotoShown = true;
+            setNewImage(data.url);
+            setNewImageSource('photo');
+            setPhotoTotalMatches(data.totalMatches ?? 1);
+            setPhotoSkipIndex(data.currentIndex ?? skip);
+            setNewImageStatus(data.matchedName ? `Matched: ${data.matchedName}` : 'Photo matched.');
+            setGeneratingNewImage(false);
+          }
+        });
+      }
+
+      const trans = reuseExistingTrans
+        ? { ...translatedNames!, translated: true }
+        : await requestProductTranslation(cleanName, lang, idToken, controller.signal);
+      if (seq !== lookupSeqRef.current || controller.signal.aborted) return;
+
+      setTranslatedNames({
+        nameEn: trans.nameEn,
+        nameKn: trans.nameKn,
+        nameHi: trans.nameHi,
+        searchQuery: trans.searchQuery,
+        category: trans.category,
+        categoryKn: trans.categoryKn,
+        categoryHi: trans.categoryHi,
+        categoryImageQuery: trans.categoryImageQuery,
+        isNewCategory: trans.isNewCategory,
+      });
+
+      // Automatically select existing OR newly created category (unless manually picked for this product)
+      let effectiveCat: ProductCategory = options?.category ?? newCategory;
+      let isNewCat = false;
+      if (trans.category && !userPickedCategoryRef.current) {
+        effectiveCat = trans.category;
+        isNewCat = Boolean(trans.isNewCategory);
+        setNewCategory(effectiveCat);
+        setNewCategoryIsCustom(isNewCat);
+        setAutoCategoryApplied(true);
+      } else if (trans.category && userPickedCategoryRef.current) {
+        isNewCat = !CATEGORIES.some(
+          (c) => c.id.toLowerCase() === String(effectiveCat).toLowerCase()
+        ) && !customCategories.some(
+          (c) => c.nameEn.toLowerCase() === String(effectiveCat).toLowerCase()
+        );
+      }
+      setTranslatingName(false);
+
+      // Start fetching a clean real Category Image in parallel if this is a new category
+      let catImgPromise: Promise<string | null> = Promise.resolve(null);
+      if (isNewCat && effectiveCat) {
+        setGeneratingCategoryImage(true);
+        catImgPromise = requestCategoryImage(
+          String(effectiveCat),
+          trans.categoryImageQuery,
+          idToken,
+          controller.signal
+        ).then((imgUrl) => {
+          if (seq === lookupSeqRef.current && !controller.signal.aborted) {
+            setNewCategoryImage(imgUrl || '');
+            setGeneratingCategoryImage(false);
+          }
+          return imgUrl;
+        });
+      } else {
+        setGeneratingCategoryImage(false);
+        setNewCategoryImage(
+          findCategoryPhotoFallback(effectiveCat, customCategories)
+        );
+      }
+
+      if (skipPhotoSearch) {
+        await catImgPromise;
+        return;
+      }
+
+      // If we already found a bundled library match earlier, just wait for category photo
+      if (earlyLibraryMatch) {
+        const resolvedCatImg = await catImgPromise;
+        if (seq === lookupSeqRef.current && isNewCat && !resolvedCatImg) {
+          setNewCategoryImage(earlyLibraryMatch);
+        }
+        return;
+      }
+
+      // Check bundled studio library match against translated English name (for Kannada/Hindi input)
+      if (skip === 0 && !options?.forceOnline) {
+        const matchedLib =
+          findMatchingLibraryImage(trans.searchQuery) ||
+          findMatchingLibraryImage(trans.nameEn) ||
+          findMatchingLibraryImage(cleanName);
+        if (matchedLib) {
+          setNewImage(matchedLib);
+          setNewImageSource('library');
+          setPhotoSkipIndex(0);
+          setPhotoTotalMatches(0);
+          setNewImageStatus('Matched product photo.');
+          setGeneratingNewImage(false);
+          const resolvedCatImg = await catImgPromise;
+          if (seq === lookupSeqRef.current && isNewCat && !resolvedCatImg) {
+            setNewCategoryImage(matchedLib);
+          }
+          return;
+        }
+      }
+
+      // Await the prefetched English photo OR fetch now (for Kannada/Hindi or refined query)
+      let photoData = earlyPhotoPromise ? await earlyPhotoPromise : null;
+      if (seq !== lookupSeqRef.current || controller.signal.aborted) return;
+
+      if (!photoData?.url && !earlyPhotoShown) {
+        const refinedQuery = (trans.searchQuery || trans.nameEn || cleanName).trim();
+        const shouldRefetch =
+          !earlyPhotoPromise ||
+          refinedQuery.toLowerCase() !== cleanName.toLowerCase();
+        if (shouldRefetch) {
+          photoData = await fetchOnlineProductPhoto(
+            refinedQuery,
+            effectiveCat,
+            skip,
+            idToken,
+            controller.signal
+          );
+          if (seq !== lookupSeqRef.current || controller.signal.aborted) return;
+        }
+      }
+
+      if (photoData?.url) {
+        if (!earlyPhotoShown) {
+          setNewImage(photoData.url);
+          setNewImageSource('photo');
+          setPhotoTotalMatches(photoData.totalMatches ?? 1);
+          setPhotoSkipIndex(photoData.currentIndex ?? skip);
+          setNewImageStatus(
+            photoData.matchedName ? `Matched: ${photoData.matchedName}` : 'Photo matched.'
+          );
+          setGeneratingNewImage(false);
+        }
+        const resolvedCatImg = await catImgPromise;
+        if (seq === lookupSeqRef.current && isNewCat && !resolvedCatImg) {
+          setNewCategoryImage(photoData.url);
+        }
+        return;
+      }
+
+      // Fallback to real category photo
+      const resolvedCatImg = await catImgPromise;
+      if (seq !== lookupSeqRef.current || controller.signal.aborted) return;
+      const fallbackImg =
+        resolvedCatImg || findCategoryPhotoFallback(effectiveCat, customCategories);
+      setNewImage(fallbackImg);
+      setNewImageSource('category');
+      setPhotoTotalMatches(0);
+      setPhotoSkipIndex(0);
+      setNewImageStatus(
+        isNewCat && resolvedCatImg
+          ? `Category photo ready for "${effectiveCat}".`
+          : 'Using category photo.'
+      );
+    } catch {
+      if (seq !== lookupSeqRef.current || controller.signal.aborted) return;
+      setNewImage(findCategoryPhotoFallback(options?.category ?? newCategory, customCategories));
+      setNewImageSource('category');
+      setNewImageStatus('Using category photo.');
+    } finally {
+      if (seq === lookupSeqRef.current) {
+        setTranslatingName(false);
+        setGeneratingNewImage(false);
+        setGeneratingCategoryImage(false);
+      }
+    }
+  };
+
   const handleSubmitNewProduct = async (e: React.FormEvent) => {
     e.preventDefault();
     const priceNum = parseFloat(newPrice);
-    const costNum = newCostPrice.trim() ? parseFloat(newCostPrice) : null;
+    const cleanInput = newProductName.trim();
 
-    if (!newNameEn.trim() || Number.isNaN(priceNum) || priceNum <= 0) {
+    if (!cleanInput || Number.isNaN(priceNum) || priceNum <= 0) {
       setFormError('Please enter a valid product name and selling price.');
       return;
     }
@@ -704,11 +1224,55 @@ export const OwnerInventoryTab: React.FC<OwnerInventoryTabProps> = ({
     setAddingProduct(true);
     setFormError(null);
     try {
+      // Ensure we always save English, Kannada, and Hindi names + auto-category
+      const activeMatchesSaved =
+        translatedNames &&
+        (lang === 'kn'
+          ? translatedNames.nameKn === cleanInput
+          : translatedNames.nameEn === cleanInput);
+
+      const finalNames = activeMatchesSaved
+        ? translatedNames!
+        : await requestProductTranslation(cleanInput, lang);
+
+      const finalCategory: ProductCategory =
+        !userPickedCategoryRef.current && finalNames.category
+          ? finalNames.category
+          : newCategory;
+
+      const isKnownBuiltIn = CATEGORIES.some(
+        (c) => c.id.toLowerCase() === String(finalCategory).toLowerCase()
+      );
+      const isKnownCustom = customCategories.some(
+        (c) => c.nameEn.toLowerCase() === String(finalCategory).toLowerCase()
+      );
+      const isNewCat = !isKnownBuiltIn && !isKnownCustom;
+
+      let finalImageUrl =
+        newImage ||
+        newCategoryImage ||
+        findCategoryPhotoFallback(finalCategory, customCategories);
+      if (finalImageUrl.startsWith('data:image/')) {
+        finalImageUrl =
+          newCategoryImage ||
+          findCategoryPhotoFallback(finalCategory, customCategories);
+      }
+
+      // Guarantee a real category image for newly created categories in the Customer Portal
+      let finalCategoryImage = newCategoryImage;
+      if (isNewCat && !finalCategoryImage) {
+        finalCategoryImage =
+          (await requestCategoryImage(
+            String(finalCategory),
+            finalNames.categoryImageQuery
+          )) || finalImageUrl;
+      }
+
       await onAddNewProduct({
-        nameEn: newNameEn.trim(),
-        nameKn: newNameKn.trim() || newNameEn.trim(),
-        nameHi: newNameHi.trim() || newNameEn.trim(),
-        category: newCategory,
+        nameEn: (finalNames.nameEn || cleanInput).trim().slice(0, 120),
+        nameKn: (finalNames.nameKn || finalNames.nameEn || cleanInput).trim().slice(0, 120),
+        nameHi: (finalNames.nameHi || finalNames.nameEn || cleanInput).trim().slice(0, 120),
+        category: finalCategory,
         sellingUnit: newSellingUnit,
         priceUnitBaseQty,
         minOrderBaseQty,
@@ -716,24 +1280,168 @@ export const OwnerInventoryTab: React.FC<OwnerInventoryTabProps> = ({
         stockBaseQty,
         minAlertBaseQty,
         price: priceNum,
-        costPrice: costNum !== null && !Number.isNaN(costNum) ? costNum : null,
+        costPrice: null,
         expiryDate: newExpiry.trim() || undefined,
-        image: newImage,
+        image: finalImageUrl,
+        ...(isNewCat && finalCategoryImage
+          ? {
+              categoryMeta: {
+                nameKn: finalNames.categoryKn || String(finalCategory),
+                nameHi: finalNames.categoryHi || String(finalCategory),
+                image: finalCategoryImage,
+                isNewCategory: true,
+              },
+            }
+          : {}),
       });
-      setNewNameEn('');
-      setNewNameKn('');
-      setNewNameHi('');
+      setNewProductName('');
+      setTranslatedNames(null);
       setNewPrice('');
-      setNewCostPrice('');
       setNewExpiry('');
+      setNewCategoryImage('');
+      setNewCategoryIsCustom(false);
+      setNewImage(findCategoryPhotoFallback(finalCategory, customCategories));
+      setNewImageSource('default');
+      setPhotoSkipIndex(0);
+      setPhotoTotalMatches(0);
+      setNewImageStatus(null);
+      setNewImageError(null);
+      setShowMoreNewOptions(false);
+      userPickedCategoryRef.current = false;
+      setAutoCategoryApplied(false);
+      lastLookupKeyRef.current = '';
+      lastProductRootRef.current = '';
       setShowAddForm(false);
     } finally {
       setAddingProduct(false);
     }
   };
 
+  const handleUploadNewProductImage = async (file: File) => {
+    if (!file) return;
+    if (!['image/jpeg', 'image/jpg', 'image/png', 'image/webp'].includes(file.type.toLowerCase())) {
+      setNewImageError('Please select a JPG, PNG, or WEBP image.');
+      return;
+    }
+    if (file.size > 4 * 1024 * 1024) {
+      setNewImageError('Image must be 4 MB or smaller.');
+      return;
+    }
+    setUploadingNewImage(true);
+    setNewImageError(null);
+    setNewImageStatus(null);
+    try {
+      // Fit cleanly into a pure-white 640x640 studio product card before uploading
+      const fittedDataUrl = await fitProductImageToSquareCard(file);
+      const idToken = await auth.currentUser?.getIdToken();
+      if (!idToken) {
+        throw new Error('Please sign in again to upload a product image.');
+      }
+      const res = await fetch('/api/catalog/upload-product-image', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          imageBase64: fittedDataUrl,
+          mimeType: file.type === 'image/png' ? 'image/png' : 'image/jpeg',
+        }),
+      });
+      const payload = (await res.json().catch(() => null)) as {
+        url?: string;
+        error?: string;
+      } | null;
+      if (!res.ok || !payload?.url) {
+        throw new Error(
+          payload?.error ||
+            'Please upload a clean product photo without hands, screens, or cluttered backgrounds.'
+        );
+      }
+      setNewImage(payload.url);
+      setNewImageSource('upload');
+      setNewImageStatus('Clean product image verified & fitted to card.');
+    } catch (err) {
+      setNewImageError(
+        err instanceof Error ? err.message : 'Could not upload product image.'
+      );
+    } finally {
+      setUploadingNewImage(false);
+    }
+  };
+
+  // Switch the typed product name automatically when website language changes
+  useEffect(() => {
+    const prevLang = prevLangRef.current;
+    prevLangRef.current = lang;
+    if (!showAddForm || prevLang === lang) return;
+    if (!newProductName.trim()) return;
+    if (translatedNames) {
+      const nextVal =
+        lang === 'kn'
+          ? translatedNames.nameKn
+          : translatedNames.nameEn;
+      if (nextVal) {
+        lastLookupKeyRef.current = `${lang}|${nextVal.trim()}`;
+        setNewProductName(nextVal);
+      }
+    }
+  }, [lang, showAddForm, newProductName, translatedNames]);
+
+  // Auto-translate product name, auto-select/create category, & fetch clean real photo(s) as the owner types
+  useEffect(() => {
+    if (!showAddForm) {
+      lookupAbortRef.current?.abort();
+      return;
+    }
+    const trimmed = newProductName.trim();
+    if (trimmed.length < 3) return;
+    const key = `${lang}|${trimmed}`;
+    if (lastLookupKeyRef.current === key) return;
+
+    const timer = setTimeout(() => {
+      lastLookupKeyRef.current = key;
+      void handleFindRealProductPhoto(trimmed, { skip: 0 });
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [showAddForm, lang, newProductName]);
+
+  // Keep fallback category photo synced if category changes before an exact photo is chosen
+  useEffect(() => {
+    if (!showAddForm) return;
+    if (newImageSource === 'default' || newImageSource === 'category') {
+      setNewImage(
+        newCategoryImage ||
+          findCategoryPhotoFallback(newCategory, customCategories)
+      );
+    }
+  }, [showAddForm, newCategory, newCategoryImage, newImageSource, customCategories]);
+
   return (
     <div className="space-y-4">
+      {/* Removed from Website Banner (Owner Catalogue Only) */}
+      {removedFromWebsite && onToggleShopWebsiteVisibility && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#F0CFC2] bg-[#FDF0EB] px-4 py-3 text-xs">
+          <div className="flex items-center gap-2.5 text-[#8E3519]">
+            <EyeOff className="h-4 w-4 shrink-0 text-[#B84A27]" />
+            <span>
+              <strong>Shop removed from website:</strong> {ownedStore.nameEn} is currently hidden from customers and cannot receive new orders. Your catalogue and order history are preserved.
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={savingWebsiteVisibility}
+            onClick={() => void onToggleShopWebsiteVisibility(false)}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-[#236B48] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#1B5539] disabled:opacity-60 cursor-pointer shrink-0"
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            <span>
+              {savingWebsiteVisibility ? 'Restoring...' : 'Restore Shop to Website'}
+            </span>
+          </button>
+        </div>
+      )}
+
       {/* Low-Stock Notification Banner */}
       {(stockAlerts.outOfStock.length > 0 || stockAlerts.lowStock.length > 0) && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#EED9B7] bg-[#FEF9EE] px-4 py-3 text-xs">
@@ -1059,94 +1767,127 @@ export const OwnerInventoryTab: React.FC<OwnerInventoryTabProps> = ({
         </div>
       )}
 
-      {/* Add New Product Form */}
+      {/* Add New Product Form (Simple, Active Language Only, Real Original Photo) */}
       {showAddForm && (
         <form
           onSubmit={handleSubmitNewProduct}
           className="rounded-2xl border border-[#C5DEC9] bg-white p-5 space-y-4"
         >
           <div className="flex items-center justify-between">
-            <h4 className="font-display text-base font-semibold text-[#1F241F]">
-              Add New Product to {ownedStore.nameEn}
-            </h4>
+            <div>
+              <h4 className="font-display text-base font-semibold text-[#1F241F]">
+                Add New Product to {ownedStore.nameEn}
+              </h4>
+              <p className="mt-0.5 text-[11px] text-[#5F645E]">
+                Enter the product name in {getLanguageDisplayMeta(lang).nativeLabel} — it converts automatically when switching languages.
+              </p>
+            </div>
             <button
               type="button"
               onClick={() => setShowAddForm(false)}
-              className="text-[#666B64] hover:text-[#1F241F]"
+              className="text-[#666B64] hover:text-[#1F241F] cursor-pointer"
             >
               <X className="h-4 w-4" />
             </button>
           </div>
 
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-            <div>
-              <label className="mb-1 block text-[11px] font-medium text-[#5F645E]">
-                English Name *
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-12">
+            {/* Single active-language Product Name input */}
+            <div className="sm:col-span-6">
+              <label className="mb-1 flex items-center justify-between text-[11px] font-medium text-[#5F645E]">
+                <span>Product Name ({getLanguageDisplayMeta(lang).nativeLabel}) *</span>
+                {translatingName && (
+                  <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-[#236B48]">
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    Auto-translating...
+                  </span>
+                )}
               </label>
               <input
                 type="text"
                 required
-                value={newNameEn}
-                onChange={(e) => setNewNameEn(e.target.value)}
-                placeholder="e.g. Organic Toor Dal"
-                className="w-full rounded-xl border border-[#E5DFD3] bg-[#FCFBF7] px-3 py-2 text-xs text-[#1F241F] focus:border-[#236B48] focus:outline-none"
+                value={newProductName}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  const nextRoot = val.trim().toLowerCase().split(/\s+/)[0] || '';
+                  if (
+                    val.trim().length < 2 ||
+                    (lastProductRootRef.current &&
+                      nextRoot &&
+                      !nextRoot.startsWith(lastProductRootRef.current.slice(0, 3)) &&
+                      !lastProductRootRef.current.startsWith(nextRoot.slice(0, 3)))
+                  ) {
+                    userPickedCategoryRef.current = false;
+                    setAutoCategoryApplied(false);
+                    setNewCategoryIsCustom(false);
+                    setNewCategoryImage('');
+                  }
+                  if (nextRoot.length >= 2) {
+                    lastProductRootRef.current = nextRoot;
+                  }
+                  setNewProductName(val);
+                }}
+                placeholder={getLanguageDisplayMeta(lang).placeholder}
+                className="w-full rounded-xl border border-[#E5DFD3] bg-[#FCFBF7] px-3 py-2.5 text-xs font-medium text-[#1F241F] focus:border-[#236B48] focus:outline-none"
               />
+              {translatedNames && newProductName.trim().length >= 2 && (
+                <p className="mt-1 truncate text-[10px] text-[#666B64]">
+                  Auto-saved in English · ಕನ್ನಡ · हिन्दी ({translatedNames.nameEn} / {translatedNames.nameKn} / {translatedNames.nameHi})
+                </p>
+              )}
             </div>
-            <div>
-              <label className="mb-1 block text-[11px] font-medium text-[#5F645E]">
-                Kannada Name
-              </label>
-              <input
-                type="text"
-                value={newNameKn}
-                onChange={(e) => setNewNameKn(e.target.value)}
-                placeholder="ಕನ್ನಡ ಹೆಸರು"
-                className="w-full rounded-xl border border-[#E5DFD3] bg-[#FCFBF7] px-3 py-2 text-xs text-[#1F241F] focus:border-[#236B48] focus:outline-none"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-[11px] font-medium text-[#5F645E]">
-                Hindi Name
-              </label>
-              <input
-                type="text"
-                value={newNameHi}
-                onChange={(e) => setNewNameHi(e.target.value)}
-                placeholder="हिन्दी नाम"
-                className="w-full rounded-xl border border-[#E5DFD3] bg-[#FCFBF7] px-3 py-2 text-xs text-[#1F241F] focus:border-[#236B48] focus:outline-none"
-              />
-            </div>
-          </div>
 
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-6">
-            <div className="col-span-2">
-              <label className="mb-1 block text-[11px] font-medium text-[#5F645E]">
-                Category
+            <div className="sm:col-span-4">
+              <label className="mb-1 flex items-center justify-between text-[11px] font-medium text-[#5F645E]">
+                <span>Category *</span>
+                {autoCategoryApplied && (
+                  <span className="text-[10px] font-semibold text-[#236B48]">
+                    {newCategoryIsCustom ? 'New category created' : 'Auto-selected'}
+                  </span>
+                )}
               </label>
               <select
                 value={newCategory}
-                onChange={(e) =>
-                  setNewCategory(e.target.value as ProductCategory)
-                }
-                className="w-full rounded-xl border border-[#E5DFD3] bg-[#FCFBF7] px-3 py-2 text-xs text-[#1F241F]"
+                onChange={(e) => {
+                  const picked = e.target.value as ProductCategory;
+                  userPickedCategoryRef.current = true;
+                  setAutoCategoryApplied(false);
+                  setNewCategory(picked);
+                  const isBuiltIn = CATEGORIES.some((c) => c.id === picked);
+                  const isSavedCustom = customCategories.some((c) => c.nameEn === picked);
+                  setNewCategoryIsCustom(!isBuiltIn && !isSavedCustom);
+                  setNewCategoryImage(
+                    findCategoryPhotoFallback(picked, customCategories)
+                  );
+                }}
+                className="w-full rounded-xl border border-[#E5DFD3] bg-[#FCFBF7] px-3 py-2.5 text-xs text-[#1F241F] focus:border-[#236B48] focus:outline-none"
               >
-                {CATEGORIES.filter((c) => c.id !== 'All').map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.labelEn}
-                  </option>
-                ))}
+                {categoryOptions
+                  .filter(
+                    (c) =>
+                      c.id !== 'All' &&
+                      c.id !== 'Needs Classification' &&
+                      c.id !== 'Needs Review'
+                  )
+                  .map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {lang === 'kn' ? c.labelKn : c.labelEn}
+                      {c.isNew ? ' (New)' : ''}
+                    </option>
+                  ))}
               </select>
             </div>
-            <div>
+
+            <div className="sm:col-span-2">
               <label className="mb-1 block text-[11px] font-medium text-[#5F645E]">
-                Selling Unit
+                Unit *
               </label>
               <select
                 value={newSellingUnit}
                 onChange={(e) =>
                   handleNewUnitChange(e.target.value as SellingUnit)
                 }
-                className="w-full rounded-xl border border-[#E5DFD3] bg-[#FCFBF7] px-2.5 py-2 text-xs font-semibold text-[#1F241F]"
+                className="w-full rounded-xl border border-[#E5DFD3] bg-[#FCFBF7] px-2.5 py-2.5 text-xs font-semibold text-[#1F241F] focus:border-[#236B48] focus:outline-none"
               >
                 {SELLING_UNIT_OPTIONS.map((opt) => (
                   <option key={opt.value} value={opt.value}>
@@ -1155,22 +1896,12 @@ export const OwnerInventoryTab: React.FC<OwnerInventoryTabProps> = ({
                 ))}
               </select>
             </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
             <div>
               <label className="mb-1 block text-[11px] font-medium text-[#5F645E]">
-                Price Basis ({newSellingUnit})
-              </label>
-              <input
-                type="number"
-                min="0.1"
-                step="any"
-                value={newPriceBasis}
-                onChange={(e) => setNewPriceBasis(e.target.value)}
-                className="w-full rounded-xl border border-[#E5DFD3] bg-[#FCFBF7] px-3 py-2 text-xs tabular-nums"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-[11px] font-medium text-[#5F645E]">
-                Sell Price ₹ *
+                Sell Price ₹ (per {newPriceBasis || 1} {newSellingUnit}) *
               </label>
               <input
                 type="number"
@@ -1180,37 +1911,21 @@ export const OwnerInventoryTab: React.FC<OwnerInventoryTabProps> = ({
                 value={newPrice}
                 onChange={(e) => setNewPrice(e.target.value)}
                 placeholder="₹"
-                className="w-full rounded-xl border border-[#E5DFD3] bg-[#FCFBF7] px-3 py-2 text-xs tabular-nums"
+                className="w-full rounded-xl border border-[#E5DFD3] bg-[#FCFBF7] px-3 py-2 text-xs tabular-nums focus:border-[#236B48] focus:outline-none"
               />
             </div>
             <div>
               <label className="mb-1 block text-[11px] font-medium text-[#5F645E]">
-                Cost Price ₹
+                Stock Qty ({newSellingUnit}) *
               </label>
               <input
                 type="number"
-                min="0"
-                step="0.5"
-                value={newCostPrice}
-                onChange={(e) => setNewCostPrice(e.target.value)}
-                placeholder="Optional"
-                className="w-full rounded-xl border border-[#E5DFD3] bg-[#FCFBF7] px-3 py-2 text-xs tabular-nums"
-              />
-            </div>
-          </div>
-
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-6">
-            <div>
-              <label className="mb-1 block text-[11px] font-medium text-[#5F645E]">
-                Initial Stock ({newSellingUnit})
-              </label>
-              <input
-                type="number"
+                required
                 min="0"
                 step="any"
                 value={newStockDisplay}
                 onChange={(e) => setNewStockDisplay(e.target.value)}
-                className="w-full rounded-xl border border-[#E5DFD3] bg-[#FCFBF7] px-2.5 py-2 text-xs tabular-nums"
+                className="w-full rounded-xl border border-[#E5DFD3] bg-[#FCFBF7] px-3 py-2 text-xs tabular-nums focus:border-[#236B48] focus:outline-none"
               />
             </div>
             <div>
@@ -1223,33 +1938,7 @@ export const OwnerInventoryTab: React.FC<OwnerInventoryTabProps> = ({
                 step="any"
                 value={newMinAlertDisplay}
                 onChange={(e) => setNewMinAlertDisplay(e.target.value)}
-                className="w-full rounded-xl border border-[#E5DFD3] bg-[#FCFBF7] px-2.5 py-2 text-xs tabular-nums"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-[11px] font-medium text-[#5F645E]">
-                Min Order ({newSellingUnit})
-              </label>
-              <input
-                type="number"
-                min="0.1"
-                step="any"
-                value={newMinOrder}
-                onChange={(e) => setNewMinOrder(e.target.value)}
-                className="w-full rounded-xl border border-[#E5DFD3] bg-[#FCFBF7] px-2.5 py-2 text-xs tabular-nums"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-[11px] font-medium text-[#5F645E]">
-                Step ({newSellingUnit})
-              </label>
-              <input
-                type="number"
-                min="0.1"
-                step="any"
-                value={newStepQty}
-                onChange={(e) => setNewStepQty(e.target.value)}
-                className="w-full rounded-xl border border-[#E5DFD3] bg-[#FCFBF7] px-2.5 py-2 text-xs tabular-nums"
+                className="w-full rounded-xl border border-[#E5DFD3] bg-[#FCFBF7] px-3 py-2 text-xs tabular-nums focus:border-[#236B48] focus:outline-none"
               />
             </div>
             <div>
@@ -1260,24 +1949,196 @@ export const OwnerInventoryTab: React.FC<OwnerInventoryTabProps> = ({
                 type="date"
                 value={newExpiry}
                 onChange={(e) => setNewExpiry(e.target.value)}
-                className="w-full rounded-xl border border-[#E5DFD3] bg-[#FCFBF7] px-2.5 py-2 text-xs"
+                className="w-full rounded-xl border border-[#E5DFD3] bg-[#FCFBF7] px-3 py-2 text-xs focus:border-[#236B48] focus:outline-none"
               />
             </div>
-            <div>
-              <label className="mb-1 block text-[11px] font-medium text-[#5F645E]">
-                Product Image
-              </label>
-              <select
-                value={newImage}
-                onChange={(e) => setNewImage(e.target.value)}
-                className="w-full rounded-xl border border-[#E5DFD3] bg-[#FCFBF7] px-2.5 py-2 text-xs"
-              >
-                {IMAGE_CHOICES.map((img) => (
-                  <option key={img.path} value={img.path}>
-                    {img.label}
-                  </option>
-                ))}
-              </select>
+          </div>
+
+          {/* Collapsible optional unit rules */}
+          <div>
+            <button
+              type="button"
+              onClick={() => setShowMoreNewOptions((prev) => !prev)}
+              className="text-[11px] font-semibold text-[#236B48] hover:underline cursor-pointer"
+            >
+              {showMoreNewOptions
+                ? 'Hide extra details'
+                : '+ More details (price basis, min order, step)'}
+            </button>
+            {showMoreNewOptions && (
+              <div className="mt-2.5 grid grid-cols-1 gap-3 sm:grid-cols-3 rounded-xl border border-[#ECE7DC] bg-[#FCFBF7] p-3">
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-[#5F645E]">
+                    Price Basis ({newSellingUnit})
+                  </label>
+                  <input
+                    type="number"
+                    min="0.1"
+                    step="any"
+                    value={newPriceBasis}
+                    onChange={(e) => setNewPriceBasis(e.target.value)}
+                    className="w-full rounded-xl border border-[#E5DFD3] bg-white px-2.5 py-2 text-xs tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-[#5F645E]">
+                    Min Order ({newSellingUnit})
+                  </label>
+                  <input
+                    type="number"
+                    min="0.1"
+                    step="any"
+                    value={newMinOrder}
+                    onChange={(e) => setNewMinOrder(e.target.value)}
+                    className="w-full rounded-xl border border-[#E5DFD3] bg-white px-2.5 py-2 text-xs tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-[#5F645E]">
+                    Step ({newSellingUnit})
+                  </label>
+                  <input
+                    type="number"
+                    min="0.1"
+                    step="any"
+                    value={newStepQty}
+                    onChange={(e) => setNewStepQty(e.target.value)}
+                    className="w-full rounded-xl border border-[#E5DFD3] bg-white px-2.5 py-2 text-xs tabular-nums"
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Product Photo & Auto-Created Category Photo Preview */}
+          <div className="rounded-2xl border border-[#ECE7DC] bg-[#FCFBF7] p-3.5">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex items-center gap-3.5 min-w-0">
+                <div className="relative flex h-28 w-28 shrink-0 items-center justify-center overflow-hidden rounded-2xl border border-[#E5DFD3] bg-white p-2 shadow-2xs">
+                  {generatingNewImage || uploadingNewImage ? (
+                    <Loader2 className="h-6 w-6 animate-spin text-[#236B48]" />
+                  ) : (
+                    <ProductImage
+                      src={newImage}
+                      alt={newProductName || 'New product preview'}
+                      fallbackIconClassName="h-6 w-6 text-[#9EA29A]"
+                    />
+                  )}
+                </div>
+                {newCategoryIsCustom && (
+                  <div className="flex flex-col items-center gap-1 shrink-0">
+                    <div className="relative flex h-20 w-20 items-center justify-center overflow-hidden rounded-xl border border-[#CEE6D7] bg-white p-1.5 shadow-2xs">
+                      {generatingCategoryImage ? (
+                        <Loader2 className="h-5 w-5 animate-spin text-[#236B48]" />
+                      ) : (
+                        <ProductImage
+                          src={newCategoryImage || newImage}
+                          alt={String(newCategory)}
+                          fallbackIconClassName="h-5 w-5 text-[#9EA29A]"
+                        />
+                      )}
+                    </div>
+                    <span className="max-w-[88px] truncate text-[10px] font-semibold text-[#236B48]">
+                      {String(newCategory)}
+                    </span>
+                  </div>
+                )}
+                <div className="min-w-0">
+                  <label className="block text-xs font-semibold text-[#1F241F]">
+                    {newCategoryIsCustom
+                      ? 'Product & New Category Photos'
+                      : 'Product Photo'}
+                  </label>
+                  {newImageStatus && !newImageError && (
+                    <p className="mt-1 text-[11px] font-medium text-[#236B48]">
+                      {newImageStatus}
+                    </p>
+                  )}
+                  {newImageError && (
+                    <p className="mt-1 text-[11px] font-medium text-[#B84A27]">
+                      {newImageError}
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <input
+                  ref={newProductImageInputRef}
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp"
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    e.target.value = '';
+                    if (f) void handleUploadNewProductImage(f);
+                  }}
+                />
+                <button
+                  type="button"
+                  disabled={generatingNewImage || uploadingNewImage || newProductName.trim().length < 2}
+                  onClick={() =>
+                    void handleFindRealProductPhoto(newProductName, {
+                      skip:
+                        newImageSource === 'photo' && photoTotalMatches > 1
+                          ? photoSkipIndex + 1
+                          : newImageSource === 'library'
+                            ? 0
+                            : photoSkipIndex + 1,
+                      forceOnline: true,
+                      category: newCategory,
+                    })
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[#C5DEC9] bg-[#EAF5EE] px-3 py-2 text-[11px] font-semibold text-[#1E5C3E] hover:bg-[#DCF0E3] disabled:opacity-50 cursor-pointer"
+                >
+                  {generatingNewImage ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="h-3.5 w-3.5" />
+                  )}
+                  <span>
+                    {newImageSource === 'photo' || newImageSource === 'library'
+                      ? 'Next Photo'
+                      : 'Find Photo'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={uploadingNewImage || generatingNewImage}
+                  onClick={() => newProductImageInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[#DFD8C8] bg-white px-3 py-2 text-[11px] font-semibold text-[#1F241F] hover:border-[#236B48] hover:text-[#236B48] disabled:opacity-50 cursor-pointer"
+                >
+                  {uploadingNewImage ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Upload className="h-3.5 w-3.5" />
+                  )}
+                  <span>Upload Image</span>
+                </button>
+                <div className="inline-flex items-center gap-1.5">
+                  <ImagePlus className="h-3.5 w-3.5 text-[#7A7E77]" />
+                  <select
+                    aria-label="Choose preset product image"
+                    value={IMAGE_CHOICES.some((i) => i.path === newImage) ? newImage : ''}
+                    onChange={(e) => {
+                      if (e.target.value) {
+                        setNewImage(e.target.value);
+                        setNewImageSource('preset');
+                        setNewImageError(null);
+                        setNewImageStatus('Preset gallery image selected.');
+                      }
+                    }}
+                    className="max-w-[140px] rounded-xl border border-[#E5DFD3] bg-white px-2.5 py-2 text-[11px] text-[#1F241F]"
+                  >
+                    <option value="">Or gallery...</option>
+                    {IMAGE_CHOICES.map((img) => (
+                      <option key={img.path} value={img.path}>
+                        {img.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
             </div>
           </div>
 
@@ -1291,7 +2152,7 @@ export const OwnerInventoryTab: React.FC<OwnerInventoryTabProps> = ({
             </button>
             <button
               type="submit"
-              disabled={addingProduct}
+              disabled={addingProduct || uploadingNewImage}
               className="inline-flex items-center gap-1.5 rounded-xl bg-[#236B48] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1B5539] disabled:opacity-60 cursor-pointer"
             >
               <Check className="h-3.5 w-3.5" />
@@ -1386,7 +2247,7 @@ export const OwnerInventoryTab: React.FC<OwnerInventoryTabProps> = ({
                         <div className="min-w-0">
                           <div className="flex flex-wrap items-center gap-1.5">
                             <p className="font-semibold text-[#1F241F] leading-snug">
-                              {product.nameEn}
+                              {getProductDisplayName(product, lang)}
                             </p>
                             {(product.needsReview || product.needsManualVerification) && (
                               <span className="rounded bg-[#FEF5E2] border border-[#EED9B7] px-1.5 py-0.5 text-[10px] font-semibold text-[#8E5B0C]">
@@ -2075,6 +2936,122 @@ export const OwnerInventoryTab: React.FC<OwnerInventoryTabProps> = ({
                 {deletingId === confirmDeleteProduct.id
                   ? 'Deleting...'
                   : 'Delete Product'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Shop Website Visibility Management (Owner Catalogue Only) */}
+      {onToggleShopWebsiteVisibility && (
+        <div className="rounded-2xl border border-[#ECE7DC] bg-white p-4 sm:p-5">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-start gap-3">
+              <span
+                className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
+                  removedFromWebsite
+                    ? 'bg-[#EAF5EE] text-[#236B48]'
+                    : 'bg-[#FDF0EB] text-[#B84A27]'
+                }`}
+              >
+                {removedFromWebsite ? (
+                  <Store className="h-4 w-4" />
+                ) : (
+                  <EyeOff className="h-4 w-4" />
+                )}
+              </span>
+              <div>
+                <h4 className="font-display text-sm font-semibold text-[#1F241F]">
+                  {removedFromWebsite
+                    ? 'Shop is Currently Hidden from Website'
+                    : 'Remove Shop from Website'}
+                </h4>
+                <p className="mt-0.5 text-xs leading-relaxed text-[#5F645E]">
+                  {removedFromWebsite
+                    ? `${ownedStore.nameEn} is not shown in the customer shop directory and cannot receive new orders. Restore it whenever you are ready.`
+                    : `Temporarily remove ${ownedStore.nameEn} from the customer website. Your inventory, prices, and past orders remain completely safe and you can restore the shop here anytime.`}
+                </p>
+              </div>
+            </div>
+
+            {removedFromWebsite ? (
+              <button
+                type="button"
+                disabled={savingWebsiteVisibility}
+                onClick={() => void onToggleShopWebsiteVisibility(false)}
+                className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-[#236B48] px-4 py-2 text-xs font-semibold text-white hover:bg-[#1B5539] disabled:opacity-60 cursor-pointer whitespace-nowrap"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                <span>
+                  {savingWebsiteVisibility
+                    ? 'Restoring...'
+                    : 'Restore Shop to Website'}
+                </span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={savingWebsiteVisibility}
+                onClick={() => setConfirmRemoveShop(true)}
+                className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl border border-[#E8BEB0] bg-[#FDF0EB] px-4 py-2 text-xs font-semibold text-[#9E3C1D] hover:bg-[#F9E2D8] disabled:opacity-60 cursor-pointer whitespace-nowrap"
+              >
+                <EyeOff className="h-3.5 w-3.5" />
+                <span>Remove Shop from Website</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Confirm Remove Shop from Website Modal */}
+      {confirmRemoveShop && onToggleShopWebsiteVisibility && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#1F241F]/35 p-4 backdrop-blur-[1px]"
+          onClick={() => !savingWebsiteVisibility && setConfirmRemoveShop(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm rounded-2xl border border-[#ECE7DC] bg-white p-5 space-y-4 shadow-xl"
+          >
+            <div className="flex items-start gap-3">
+              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#FDF0EB] text-[#B84A27]">
+                <EyeOff className="h-4 w-4" />
+              </span>
+              <div>
+                <h4 className="font-display text-base font-semibold text-[#1F241F]">
+                  Remove {ownedStore.nameEn} from Website?
+                </h4>
+                <p className="mt-1 text-xs leading-relaxed text-[#5F645E]">
+                  Customers will no longer see {ownedStore.nameEn} on the website or place new orders. Your product catalogue and order history will be preserved, and you can restore the shop from your catalogue page anytime.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={savingWebsiteVisibility}
+                onClick={() => setConfirmRemoveShop(false)}
+                className="rounded-xl border border-[#E5DFD3] bg-[#F8F5EE] px-4 py-2 text-xs font-semibold text-[#4D524C] cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={savingWebsiteVisibility}
+                onClick={async () => {
+                  try {
+                    await onToggleShopWebsiteVisibility(true);
+                    setConfirmRemoveShop(false);
+                  } catch {
+                    // Error surfaced by ShopOwnerPortal banner
+                  }
+                }}
+                className="rounded-xl bg-[#B84A27] px-4 py-2 text-xs font-semibold text-white hover:bg-[#9B3B1D] disabled:opacity-60 cursor-pointer"
+              >
+                {savingWebsiteVisibility
+                  ? 'Removing...'
+                  : 'Yes, Remove from Website'}
               </button>
             </div>
           </div>

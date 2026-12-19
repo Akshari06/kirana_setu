@@ -46,6 +46,7 @@ import {
 import {
   AddressLabel,
   BaseUnit,
+  CustomCategoryRecord,
   CustomerProfile,
   KiranaOrder,
   KiranaOrderItem,
@@ -161,6 +162,10 @@ function parseShopOwnershipDoc(
     openingTime: rawOpeningTime,
     closingTime: rawClosingTime,
     manualStatus: rawManualStatus,
+    removedFromWebsite:
+      typeof data.removedFromWebsite === 'boolean'
+        ? data.removedFromWebsite
+        : undefined,
     updatedAtMs: toMillis(data.updatedAt),
     hasPendingWrites,
   };
@@ -2165,6 +2170,21 @@ export async function updateShopDeliveryRadius(
 }
 
 /**
+ * Soft-removes or restores a shop on the customer-facing website without deleting orders or inventory.
+ * Strictly permitted ONLY for the verified owner of `shopId` (or admin) by Firestore security rules.
+ */
+export async function updateShopWebsiteVisibility(
+  shopId: StoreId,
+  removedFromWebsite: boolean
+): Promise<boolean> {
+  const safeRemoved = Boolean(removedFromWebsite);
+  await updateOwnedShopFields(shopId, {
+    removedFromWebsite: safeRemoved,
+  });
+  return safeRemoved;
+}
+
+/**
  * Updates the shop owner's configurable Merchant UPI ID and Merchant Display Name on /shops/{shopId}.
  * Strictly permitted ONLY for the verified owner of `shopId` by Firestore security rules.
  */
@@ -2336,9 +2356,9 @@ export async function upsertShopInventoryItem(
     docData.customUnitLabel = payload.customUnitLabel.trim().slice(0, 30);
   }
   if (payload.expiryDate !== undefined && payload.expiryDate.trim()) {
-    docData.expiryDate = payload.expiryDate.trim();
+    docData.expiryDate = payload.expiryDate.trim().slice(0, 20);
   }
-  if (payload.deleted !== undefined) {
+  if (payload.deleted !== undefined && !(payload.isCustom && !payload.deleted)) {
     docData.deleted = Boolean(payload.deleted);
   }
   if (payload.isCustom) {
@@ -4153,4 +4173,108 @@ export async function importPdfCatalogItemsToShop(
     addedIds,
   };
 }
+
+function slugifyCustomCategoryId(name: string): string {
+  return (
+    name
+      .toLowerCase()
+      .replace(/&/g, ' and ')
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 60) || 'custom-category'
+  );
+}
+
+export function subscribeCustomCategories(
+  onUpdate: (categories: CustomCategoryRecord[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  const q = query(collection(db, 'customCategories'), limit(100));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: CustomCategoryRecord[] = [];
+      snap.forEach((d) => {
+        const data = d.data() as Record<string, unknown>;
+        const nameEn = typeof data.nameEn === 'string' ? data.nameEn.trim() : '';
+        const image = typeof data.image === 'string' ? data.image.trim() : '';
+        if (!nameEn || !image) return;
+        list.push({
+          id: d.id,
+          nameEn,
+          nameKn: typeof data.nameKn === 'string' && data.nameKn.trim() ? data.nameKn.trim() : nameEn,
+          nameHi: typeof data.nameHi === 'string' && data.nameHi.trim() ? data.nameHi.trim() : nameEn,
+          image,
+          shopId: (typeof data.shopId === 'string' ? data.shopId : '') as StoreId,
+          createdByUid: typeof data.createdByUid === 'string' ? data.createdByUid : undefined,
+          updatedAtMs: toMillis(data.updatedAt),
+        });
+      });
+      onUpdate(list);
+    },
+    (err) => {
+      logFirestoreError(err, OperationType.LIST, 'customCategories');
+      if (onError) onError(err);
+    }
+  );
+}
+
+export async function upsertCustomCategory(params: {
+  shopId: StoreId;
+  nameEn: string;
+  nameKn: string;
+  nameHi: string;
+  image: string;
+}): Promise<CustomCategoryRecord | null> {
+  const user = auth.currentUser;
+  if (!user) return null;
+  const cleanEn = params.nameEn.trim().slice(0, 80);
+  const cleanImg = params.image.trim().slice(0, 300);
+  if (cleanEn.length < 2 || !cleanImg) return null;
+  const id = slugifyCustomCategoryId(cleanEn);
+  const ref = doc(db, 'customCategories', id);
+
+  try {
+    const existingSnap = await getDoc(ref);
+    if (existingSnap.exists()) {
+      const existingData = existingSnap.data() as Record<string, unknown>;
+      return {
+        id,
+        nameEn: typeof existingData.nameEn === 'string' ? existingData.nameEn : cleanEn,
+        nameKn: typeof existingData.nameKn === 'string' ? existingData.nameKn : params.nameKn.trim().slice(0, 80),
+        nameHi: typeof existingData.nameHi === 'string' ? existingData.nameHi : params.nameHi.trim().slice(0, 80),
+        image: typeof existingData.image === 'string' ? existingData.image : cleanImg,
+        shopId: (typeof existingData.shopId === 'string' ? existingData.shopId : params.shopId) as StoreId,
+        createdByUid: typeof existingData.createdByUid === 'string' ? existingData.createdByUid : user.uid,
+        updatedAtMs: toMillis(existingData.updatedAt),
+      };
+    }
+
+    const docData = {
+      id,
+      nameEn: cleanEn,
+      nameKn: (params.nameKn || cleanEn).trim().slice(0, 80),
+      nameHi: (params.nameHi || cleanEn).trim().slice(0, 80),
+      image: cleanImg,
+      shopId: params.shopId,
+      createdByUid: user.uid,
+      updatedAt: serverTimestamp(),
+    };
+    await setDoc(ref, docData);
+    return {
+      id,
+      nameEn: docData.nameEn,
+      nameKn: docData.nameKn,
+      nameHi: docData.nameHi,
+      image: docData.image,
+      shopId: params.shopId,
+      createdByUid: user.uid,
+      updatedAtMs: Date.now(),
+    };
+  } catch (err) {
+    logFirestoreError(err, OperationType.WRITE, `customCategories/${id}`);
+    return null;
+  }
+}
+
 

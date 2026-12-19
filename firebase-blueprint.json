@@ -125,6 +125,7 @@
         "openingTime": { "type": "string", "maxLength": 5, "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$", "description": "Owner-configured daily opening time in 24-hour HH:MM format." },
         "closingTime": { "type": "string", "maxLength": 5, "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$", "description": "Owner-configured daily closing time in 24-hour HH:MM format." },
         "manualStatus": { "type": "string", "enum": ["auto", "open", "closed"], "description": "Shop status control mode: auto follows schedule, or manual open/closed override." },
+        "removedFromWebsite": { "type": "boolean", "description": "Owner-controlled soft-removal flag hiding the shop from the customer website without deleting orders or inventory." },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -319,6 +320,22 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["utrKey", "orderId", "storeId", "customerUid", "status", "createdAt", "updatedAt"]
+    },
+    "CustomCategory": {
+      "title": "CustomCategory",
+      "description": "Dynamically created grocery category with multilingual labels and an auto-created clean category image for the Customer Portal.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 80 },
+        "nameEn": { "type": "string", "maxLength": 80 },
+        "nameKn": { "type": "string", "maxLength": 80 },
+        "nameHi": { "type": "string", "maxLength": 80 },
+        "image": { "type": "string", "maxLength": 300 },
+        "shopId": { "type": "string", "maxLength": 64 },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "nameEn", "nameKn", "nameHi", "image", "shopId", "createdByUid", "updatedAt"]
     }
   },
   "firestore": {
@@ -361,6 +378,10 @@
     "/usedUtrs/{utrKey}": {
       "schema": "UsedUtr",
       "description": "Uniqueness lock keyed by normalized uppercase UTR to prevent duplicate UTR submissions across orders."
+    },
+    "/customCategories/{categoryId}": {
+      "schema": "CustomCategory",
+      "description": "Publicly readable dynamically created categories with multilingual names and auto-created category images; writable by verified shop owners."
     }
   }
 }

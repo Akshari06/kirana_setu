@@ -5,13 +5,16 @@ import {
   CheckCircle2,
   ClipboardList,
   Clock,
+  EyeOff,
   IndianRupee,
   Loader2,
   MapPin,
   Package,
   Radar,
+  RotateCcw,
   Save,
   Sparkles,
+  Store,
   TrendingUp,
 } from 'lucide-react';
 import { ProductImage } from '../ProductImage';
@@ -78,6 +81,10 @@ interface OwnerDashboardTabProps {
     manualStatus: ShopStatusMode;
   }) => Promise<void>;
   awaitingUpiCount?: number;
+  removedFromWebsite?: boolean;
+  savingWebsiteVisibility?: boolean;
+  onRequestRemoveShop?: () => void;
+  onRestoreShop?: () => Promise<void>;
 }
 
 const RADIUS_PRESETS_KM = [1, 2, 3, 5, 10];
@@ -102,6 +109,10 @@ export const OwnerDashboardTab: React.FC<OwnerDashboardTabProps> = ({
   savingShopTimings,
   onSaveShopTimingsAndStatus,
   awaitingUpiCount = 0,
+  removedFromWebsite = false,
+  savingWebsiteVisibility = false,
+  onRequestRemoveShop,
+  onRestoreShop,
 }) => {
   const [radiusInput, setRadiusInput] = useState<string>(
     String(deliveryRadiusKm)
@@ -1043,6 +1054,75 @@ export const OwnerDashboardTab: React.FC<OwnerDashboardTabProps> = ({
           )}
         </div>
       </div>
+
+      {/* Shop Website Visibility Card (Remove / Restore Shop) */}
+      {(onRequestRemoveShop || onRestoreShop) && (
+        <div
+          className={`rounded-2xl border p-4 sm:p-5 ${
+            removedFromWebsite
+              ? 'border-[#F0CFC2] bg-[#FDF0EB]'
+              : 'border-[#ECE7DC] bg-white'
+          }`}
+        >
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-start gap-3">
+              <span
+                className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
+                  removedFromWebsite
+                    ? 'bg-white text-[#B84A27]'
+                    : 'bg-[#FDF0EB] text-[#B84A27]'
+                }`}
+              >
+                {removedFromWebsite ? (
+                  <Store className="h-4 w-4 text-[#236B48]" />
+                ) : (
+                  <EyeOff className="h-4 w-4" />
+                )}
+              </span>
+              <div>
+                <h3 className="font-display text-sm font-semibold text-[#1F241F]">
+                  {removedFromWebsite
+                    ? `${store.nameEn} is Hidden from the Customer Website`
+                    : 'Remove Shop from Website'}
+                </h3>
+                <p className="mt-0.5 text-xs leading-relaxed text-[#5F645E]">
+                  {removedFromWebsite
+                    ? 'Customers cannot see your shop or place new orders right now. Your inventory, prices, and order history remain completely safe.'
+                    : `Temporarily hide ${store.nameEn} from the customer website anytime. Your inventory, prices, and order history stay preserved and you can restore it here whenever you are ready.`}
+                </p>
+              </div>
+            </div>
+
+            {removedFromWebsite && onRestoreShop ? (
+              <button
+                type="button"
+                disabled={savingWebsiteVisibility}
+                onClick={() => void onRestoreShop()}
+                className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-[#236B48] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#1B5539] disabled:opacity-60 cursor-pointer whitespace-nowrap"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                <span>
+                  {savingWebsiteVisibility
+                    ? 'Restoring...'
+                    : 'Restore Shop to Website'}
+                </span>
+              </button>
+            ) : (
+              onRequestRemoveShop && (
+                <button
+                  type="button"
+                  disabled={savingWebsiteVisibility}
+                  onClick={onRequestRemoveShop}
+                  className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl border border-[#E8BEB0] bg-[#FDF0EB] px-4 py-2.5 text-xs font-semibold text-[#9E3C1D] hover:bg-[#F9E2D8] disabled:opacity-60 cursor-pointer whitespace-nowrap"
+                >
+                  <EyeOff className="h-3.5 w-3.5" />
+                  <span>Remove Shop from Website</span>
+                </button>
+              )
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -299,8 +299,22 @@ export interface ShopOwnershipDoc {
   closingTime?: string;
   /** Owner-configured status mode: auto follows schedule, or manual open/closed override */
   manualStatus?: ShopStatusMode;
+  /** Owner-controlled soft-removal flag hiding the shop from the customer website */
+  removedFromWebsite?: boolean;
   updatedAtMs?: number;
   hasPendingWrites?: boolean;
+}
+
+/** Dynamically created category shared across the Customer Portal and Shop Owner Portal */
+export interface CustomCategoryRecord {
+  id: string;
+  nameEn: string;
+  nameKn: string;
+  nameHi: string;
+  image: string;
+  shopId: StoreId;
+  createdByUid?: string;
+  updatedAtMs?: number;
 }
 
 /** Evaluated delivery serviceability for a registered Kirana shop relative to customer's confirmed coordinates */

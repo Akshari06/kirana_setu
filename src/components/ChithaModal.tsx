@@ -23,6 +23,8 @@ import {
   buildReviewedItemsFromLines,
   ChithaInputEntry,
   evaluateReviewedItems,
+  findSameProductVariants,
+  findShopsWithAskedProduct,
   matchSingleQueryToProduct,
   parseLineQuantity,
   ReviewedListItem,
@@ -39,7 +41,12 @@ import {
   parseRequestedQuantityToBaseQty,
 } from '../utils/unitMath';
 import { useVoiceRecognition } from '../hooks/useVoiceRecognition';
-import { Language, ShopOwnershipDoc, SpeechLang } from '../types';
+import {
+  Language,
+  ShopInventoryRecord,
+  ShopOwnershipDoc,
+  SpeechLang,
+} from '../types';
 import { evaluateLiveShopStatus } from '../utils/shopHours';
 
 interface ChithaModalProps {
@@ -57,11 +64,13 @@ interface ChithaModalProps {
   onAddItemsToStore: (
     storeId: StoreId,
     items: { productId: string; quantity: number }[],
-    switchStoreAndReplace?: boolean
+    switchStoreAndReplace?: boolean,
+    options?: { navigateToCatalogue?: boolean; silent?: boolean }
   ) => void;
   isShopClosed?: boolean;
   stores?: StoreInfo[];
   shopOwnerships?: Partial<Record<StoreId, ShopOwnershipDoc>>;
+  allShopsInventory?: Record<StoreId, Record<string, ShopInventoryRecord>>;
 }
 
 const SPEECH_LANGS: { code: SpeechLang; label: string }[] = [
@@ -86,6 +95,7 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
   isShopClosed = false,
   stores = STORES,
   shopOwnerships,
+  allShopsInventory,
 }) => {
   const [chithaText, setChithaText] = useState<string>('');
   const [reviewedItems, setReviewedItems] = useState<ReviewedListItem[]>([]);
@@ -99,6 +109,13 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
   const [imageLabel, setImageLabel] = useState<string | null>(null);
   const [isScanningImage, setIsScanningImage] = useState(false);
   const [ocrError, setOcrError] = useState<string | null>(null);
+  const [autoAddedProductIds, setAutoAddedProductIds] = useState<string[]>([]);
+  const [autoAddSummary, setAutoAddSummary] = useState<{
+    addedCount: number;
+    unavailableCount: number;
+    unmatchedCount: number;
+    shopName: string;
+  } | null>(null);
 
   const [isCameraOpen, setIsCameraOpen] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
@@ -176,6 +193,8 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
     if (!isOpen) {
       stopCameraStream();
       voice.stopListening();
+      setAutoAddSummary(null);
+      setAutoAddedProductIds([]);
     }
     return () => {
       if (streamRef.current) {
@@ -184,6 +203,12 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
       }
     };
   }, [isOpen]);
+
+  // Reset auto-add tracking if active shop changes
+  useEffect(() => {
+    setAutoAddSummary(null);
+    setAutoAddedProductIds([]);
+  }, [activeStore.id]);
 
   // Attach MediaStream to <video> element once camera view opens
   useEffect(() => {
@@ -205,6 +230,19 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
       ),
     [reviewedItems, activeStore.id, stockMatrix, storeDistances, getStockQty, stores]
   );
+
+  const autoAddedSet = useMemo(
+    () => new Set(autoAddedProductIds),
+    [autoAddedProductIds]
+  );
+
+  const excludeAlternativeIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const item of analysis.matched) {
+      if (item.product) ids.add(item.product.id);
+    }
+    return ids;
+  }, [analysis.matched]);
 
   if (!isOpen) return null;
 
@@ -280,13 +318,85 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
           ? `${prev.trim()}\n${textLines.join('\n')}`
           : textLines.join('\n')
       );
-      appendLinesToReview(
-        extracted.map((i) => ({
-          rawLine: i.itemName || i.rawText,
-          quantityValue: i.quantityValue ?? i.quantity ?? 1,
-          quantityUnit: i.quantityUnit ?? '',
-        }))
+      const entries: ChithaInputEntry[] = extracted.map((i) => ({
+        rawLine: i.itemName || i.rawText,
+        quantityValue: i.quantityValue ?? i.quantity ?? 1,
+        quantityUnit: i.quantityUnit ?? '',
+      }));
+
+      const newlyParsed = buildReviewedItemsFromLines(
+        entries,
+        catalog,
+        getUnitConfig
       );
+      const mergedNext = [...reviewedItems];
+      for (const item of newlyParsed) {
+        if (item.product) {
+          const existingIdx = mergedNext.findIndex(
+            (x) => x.product?.id === item.product?.id
+          );
+          if (existingIdx >= 0) {
+            mergedNext[existingIdx] = {
+              ...mergedNext[existingIdx],
+              quantity: mergedNext[existingIdx].quantity + item.quantity,
+            };
+            continue;
+          }
+        }
+        mergedNext.push(item);
+      }
+      setReviewedItems(mergedNext);
+
+      // Step 1: Automatically add all available, priced items directly to the cart
+      const readyToAutoAdd = newlyParsed.filter((item) => {
+        if (!item.product) return false;
+        if (item.product.priceUnavailable || item.product.price <= 0) return false;
+        if (!stockMatrix[item.product.id]?.[activeStore.id]) return false;
+        return getStockQty(item.product.id, activeStore.id) >= item.quantity;
+      });
+      const unavailableNow = newlyParsed.filter((item) => {
+        if (!item.product) return false;
+        if (item.product.priceUnavailable || item.product.price <= 0) return true;
+        if (!stockMatrix[item.product.id]?.[activeStore.id]) return true;
+        return getStockQty(item.product.id, activeStore.id) < item.quantity;
+      });
+      const unmatchedNow = newlyParsed.filter((item) => !item.product);
+
+      const hasExistingUnresolved = reviewedItems.some((item) => {
+        if (!item.product) return true;
+        if (item.product.priceUnavailable || item.product.price <= 0) return true;
+        if (!stockMatrix[item.product.id]?.[activeStore.id]) return true;
+        return getStockQty(item.product.id, activeStore.id) < item.quantity;
+      });
+
+      const allItemsResolved =
+        unavailableNow.length === 0 &&
+        unmatchedNow.length === 0 &&
+        !hasExistingUnresolved;
+
+      if (!isShopClosed && readyToAutoAdd.length > 0) {
+        const autoAddPayload = readyToAutoAdd.map((item) => ({
+          productId: item.product!.id,
+          quantity: item.quantity,
+        }));
+        onAddItemsToStore(activeStore.id, autoAddPayload, false, {
+          navigateToCatalogue: allItemsResolved,
+        });
+        setAutoAddedProductIds((prev) =>
+          Array.from(new Set([...prev, ...autoAddPayload.map((a) => a.productId)]))
+        );
+        if (allItemsResolved) {
+          onClose();
+          return;
+        }
+      }
+
+      setAutoAddSummary({
+        addedCount: isShopClosed ? 0 : readyToAutoAdd.length,
+        unavailableCount: unavailableNow.length,
+        unmatchedCount: unmatchedNow.length,
+        shopName: lang === 'kn' ? activeStore.nameKn : activeStore.nameEn,
+      });
     } catch {
       setOcrError(
         lang === 'kn'
@@ -491,14 +601,85 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
     return getStockQty(i.product.id, activeStore.id) >= i.quantity;
   });
 
+  const pendingManualAddItems = pricedAvailableItems.filter(
+    (i) => i.product && !autoAddedSet.has(i.product.id)
+  );
+
+  const handleUseAlternative = (uid: string, altProd: Product) => {
+    const targetItem = reviewedItems.find((i) => i.uid === uid);
+    const unitCfg = getUnitConfig(altProd);
+    const availQty = getStockQty(altProd.id, activeStore.id);
+    const desiredBaseQty =
+      targetItem?.requestedValue && targetItem.requestedValue > 0
+        ? parseRequestedQuantityToBaseQty(
+            targetItem.requestedValue,
+            targetItem.requestedUnit ?? '',
+            unitCfg
+          )
+        : unitCfg.minOrderBaseQty;
+    const safeQty = Math.max(
+      unitCfg.minOrderBaseQty,
+      Math.min(desiredBaseQty, availQty || desiredBaseQty)
+    );
+
+    setReviewedItems((prev) => {
+      const existingIdx = prev.findIndex((i) => i.product?.id === altProd.id);
+      if (existingIdx >= 0) {
+        return prev
+          .map((i, idx) =>
+            idx === existingIdx
+              ? { ...i, quantity: i.quantity + safeQty }
+              : i
+          )
+          .filter((i) => i.uid !== uid);
+      }
+      return prev.map((i) =>
+        i.uid === uid
+          ? { ...i, product: altProd, rawLine: altProd.nameEn, quantity: safeQty }
+          : i
+      );
+    });
+
+    if (
+      !isShopClosed &&
+      !altProd.priceUnavailable &&
+      altProd.price > 0 &&
+      stockMatrix[altProd.id]?.[activeStore.id] &&
+      availQty >= unitCfg.minOrderBaseQty
+    ) {
+      onAddItemsToStore(
+        activeStore.id,
+        [{ productId: altProd.id, quantity: safeQty }],
+        false,
+        { navigateToCatalogue: false }
+      );
+      setAutoAddedProductIds((prev) =>
+        prev.includes(altProd.id) ? prev : [...prev, altProd.id]
+      );
+    }
+  };
+
   const handleAddAvailableToCurrentShop = () => {
     if (isShopClosed) return;
-    const available = pricedAvailableItems.map((i) => ({
+    const toAdd =
+      pendingManualAddItems.length > 0
+        ? pendingManualAddItems
+        : pricedAvailableItems;
+    const available = toAdd.map((i) => ({
       productId: i.product!.id,
       quantity: i.quantity,
     }));
-    if (available.length === 0) return;
-    onAddItemsToStore(activeStore.id, available, false);
+    if (available.length === 0) {
+      onClose();
+      return;
+    }
+    if (pendingManualAddItems.length === 0 && autoAddedProductIds.length > 0) {
+      onClose();
+      return;
+    }
+    onAddItemsToStore(activeStore.id, available, false, {
+      navigateToCatalogue: true,
+    });
     onClose();
   };
 
@@ -507,7 +688,9 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
       .filter((i) => i.product)
       .map((i) => ({ productId: i.product!.id, quantity: i.quantity }));
     if (allMatched.length === 0) return;
-    onAddItemsToStore(altShop.id, allMatched, true);
+    onAddItemsToStore(altShop.id, allMatched, true, {
+      navigateToCatalogue: true,
+    });
     onClose();
   };
 
@@ -549,8 +732,8 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
               </h2>
               <p className="mt-0.5 text-xs text-[#4D524C]">
                 {lang === 'kn'
-                  ? `${activeStore.nameKn} ನಲ್ಲಿ ಸ್ಟಾಕ್ ಪರಿಶೀಲಿಸಿ. ತೂಕ/ಪ್ರಮಾಣ (ಗ್ರಾಂ, ಕೆಜಿ, ಲೀ) ಸಹ ಗುರುತಿಸಲಾಗುತ್ತದೆ.`
-                  : `Checking live stock at ${activeStore.nameEn} including weights & units (g, kg, ml, L, pcs).`}
+                  ? `ಚಿತ್ರ ಅಪ್‌ಲೋಡ್ ಮಾಡಿದ ತಕ್ಷಣ ಲಭ್ಯ ವಸ್ತುಗಳು ನೇರವಾಗಿ ಬುಟ್ಟಿಗೆ ಸೇರುತ್ತವೆ. ಲಭ್ಯವಿಲ್ಲದಿದ್ದರೆ ಅದೇ ವಸ್ತು ಬೇರೆ ಹೆಸರಿನಲ್ಲಿ ಇದೆಯೇ ಅಥವಾ ಬೇರೆ ಅಂಗಡಿಯಲ್ಲಿ ಇದೆಯೇ ಎಂದು ಹುಡುಕಲಾಗುತ್ತದೆ.`
+                  : `Uploaded photo items are added directly to your cart. Missing items only check for the same product under another name or another shop that stocks it.`}
               </p>
             </div>
           </div>
@@ -877,6 +1060,31 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
               </div>
             </div>
 
+            {autoAddSummary && (
+              <div className="mb-3 rounded-xl border border-[#C5DEC9] bg-[#EAF5EE] px-3 py-2 text-[11px] text-[#1E5C3E]">
+                <p className="flex items-center gap-1.5 font-semibold">
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                  <span>
+                    {autoAddSummary.addedCount > 0
+                      ? lang === 'kn'
+                        ? `${autoAddSummary.addedCount} ಲಭ್ಯ ವಸ್ತುಗಳನ್ನು ನೇರವಾಗಿ ${autoAddSummary.shopName} ಬುಟ್ಟಿಗೆ ಸೇರಿಸಲಾಗಿದೆ.`
+                        : `Added ${autoAddSummary.addedCount} available item${autoAddSummary.addedCount > 1 ? 's' : ''} directly to your ${autoAddSummary.shopName} cart.`
+                      : lang === 'kn'
+                        ? `${autoAddSummary.shopName} ನಲ್ಲಿ ಯಾವುದೇ ವಸ್ತುಗಳನ್ನು ನೇರವಾಗಿ ಸೇರಿಸಲು ಸಾಧ್ಯವಾಗಲಿಲ್ಲ.`
+                        : `No items could be added directly at ${autoAddSummary.shopName}.`}
+                  </span>
+                </p>
+                {(autoAddSummary.unavailableCount > 0 ||
+                  autoAddSummary.unmatchedCount > 0) && (
+                  <p className="mt-0.5 text-[#365C47]">
+                    {lang === 'kn'
+                      ? `ಕೆಳಗಿನ ಪರ್ಯಾಯ ವಸ್ತುಗಳನ್ನು ಆಯ್ಕೆಮಾಡಿ ಅಥವಾ ಎಲ್ಲಾ ವಸ್ತುಗಳಿರುವ ಹತ್ತಿರದ ಅಂಗಡಿಯನ್ನು ನೋಡಿ.`
+                      : `Review alternative product suggestions below, or switch to a nearby shop that has all requested items.`}
+                  </p>
+                )}
+              </div>
+            )}
+
             {reviewedItems.length === 0 ? (
               <div className="flex flex-1 flex-col items-center justify-center py-10 text-center text-xs text-[#7E837B]">
                 <FileText className="mb-2 h-7 w-7 opacity-40" />
@@ -902,95 +1110,230 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
                         ? 0
                         : computeLinePrice(item.quantity, prod.price, unitCfg);
                       const qtyDisplay = formatBaseQty(item.quantity, unitCfg, lang);
+                      const isInCartAlready = autoAddedSet.has(prod.id);
+                      const needsAlternative = isUnpriced || !inStockHere;
+                      const sameProductVariants = needsAlternative
+                        ? findSameProductVariants(
+                            {
+                              product: prod,
+                              rawLine: item.rawLine,
+                              quantity: item.quantity,
+                            },
+                            catalog,
+                            activeStore.id,
+                            stockMatrix,
+                            getStockQty,
+                            getUnitConfig,
+                            { excludeProductIds: excludeAlternativeIds, limit: 3 }
+                          )
+                        : [];
+                      const otherShopsWithProduct =
+                        needsAlternative && allShopsInventory
+                          ? findShopsWithAskedProduct(
+                              {
+                                product: prod,
+                                rawLine: item.rawLine,
+                                quantity: item.quantity,
+                              },
+                              activeStore.id,
+                              stores,
+                              allShopsInventory,
+                              stockMatrix,
+                              getStockQty,
+                              storeDistances,
+                              shopOwnerships,
+                              3
+                            )
+                          : [];
 
                       return (
                         <li
                           key={item.uid}
-                          className="flex items-center justify-between gap-2 rounded-xl border border-[#F0EBE1] bg-[#FCFBF7] px-2.5 py-2"
+                          className="rounded-xl border border-[#F0EBE1] bg-[#FCFBF7] px-2.5 py-2 space-y-2"
                         >
-                          <div className="flex min-w-0 items-center gap-2.5">
-                            <div className="flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-[#F0EBE1] bg-white p-1">
-                              <ProductImage
-                                src={prod.image}
-                                alt={prod.nameEn}
-                                fallbackIconClassName="h-4 w-4 text-[#9EA29A]"
-                              />
-                            </div>
-                            <div className="min-w-0">
-                              <p className="truncate text-xs font-semibold text-[#1F241F]">
-                                {lang === 'kn' ? prod.nameKn : prod.nameEn}
-                              </p>
-                              <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] tabular-nums">
-                                {isUnpriced ? (
-                                  <span className="font-bold uppercase tracking-wide text-[#B84A27]">
-                                    {lang === 'kn' ? 'ಸ್ಟಾಕ್ ಇಲ್ಲ' : 'OUT OF STOCK'}
-                                  </span>
-                                ) : (
-                                  <>
-                                    <span className="font-semibold text-[#1F241F]">
-                                      ₹{linePrice}
-                                    </span>
-                                    <span className="text-[#5F645E]">
-                                      ({formatPricePerUnit(prod.price, unitCfg, lang)})
-                                    </span>
-                                  </>
-                                )}
-                                {!isUnpriced && (
-                                  <span
-                                    className={
-                                      inStockHere
-                                        ? 'font-semibold text-[#236B48]'
-                                        : 'font-semibold text-[#B84A27]'
-                                    }
-                                  >
-                                    •{' '}
-                                    {inStockHere
-                                      ? lang === 'kn'
-                                        ? 'ಲಭ್ಯ'
-                                        : 'In Stock'
-                                      : availBase > 0
-                                        ? `Only ${formatBaseQty(availBase, unitCfg, lang)}`
-                                        : lang === 'kn'
-                                          ? 'ಸ್ಟಾಕ್ ಇಲ್ಲ'
-                                          : 'OUT OF STOCK'}
-                                  </span>
-                                )}
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex min-w-0 items-center gap-2.5">
+                              <div className="flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-[#F0EBE1] bg-white p-1">
+                                <ProductImage
+                                  src={prod.image}
+                                  alt={prod.nameEn}
+                                  fallbackIconClassName="h-4 w-4 text-[#9EA29A]"
+                                />
                               </div>
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <p className="truncate text-xs font-semibold text-[#1F241F]">
+                                    {lang === 'kn' ? prod.nameKn : prod.nameEn}
+                                  </p>
+                                  {isInCartAlready && !needsAlternative && (
+                                    <span className="shrink-0 rounded bg-[#DCF0E3] px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide text-[#1E5C3E]">
+                                      {lang === 'kn' ? 'ಬುಟ್ಟಿಯಲ್ಲಿದೆ' : 'In Cart'}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] tabular-nums">
+                                  {isUnpriced ? (
+                                    <span className="font-bold uppercase tracking-wide text-[#B84A27]">
+                                      {lang === 'kn' ? 'ಸ್ಟಾಕ್ ಇಲ್ಲ' : 'OUT OF STOCK'}
+                                    </span>
+                                  ) : (
+                                    <>
+                                      <span className="font-semibold text-[#1F241F]">
+                                        ₹{linePrice}
+                                      </span>
+                                      <span className="text-[#5F645E]">
+                                        ({formatPricePerUnit(prod.price, unitCfg, lang)})
+                                      </span>
+                                    </>
+                                  )}
+                                  {!isUnpriced && (
+                                    <span
+                                      className={
+                                        inStockHere
+                                          ? 'font-semibold text-[#236B48]'
+                                          : 'font-semibold text-[#B84A27]'
+                                      }
+                                    >
+                                      •{' '}
+                                      {inStockHere
+                                        ? lang === 'kn'
+                                          ? 'ಲಭ್ಯ'
+                                          : 'In Stock'
+                                        : availBase > 0
+                                          ? `Only ${formatBaseQty(availBase, unitCfg, lang)}`
+                                          : lang === 'kn'
+                                            ? 'ಸ್ಟಾಕ್ ಇಲ್ಲ'
+                                            : 'OUT OF STOCK'}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <div className="inline-flex items-center rounded-lg border border-[#ECE7DC] bg-white p-0.5">
+                                <button
+                                  type="button"
+                                  onClick={() => handleStepMatchedQty(item.uid, -1)}
+                                  aria-label="Decrease quantity"
+                                  className="flex h-6 w-6 items-center justify-center rounded-md text-[#1F241F] hover:bg-[#F8F5EE]"
+                                >
+                                  <Minus className="h-3 w-3" />
+                                </button>
+                                <span className="min-w-[46px] px-1 text-center text-[11px] font-bold tabular-nums whitespace-nowrap">
+                                  {qtyDisplay}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => handleStepMatchedQty(item.uid, 1)}
+                                  aria-label="Increase quantity"
+                                  className="flex h-6 w-6 items-center justify-center rounded-md text-white"
+                                  style={{ backgroundColor: activeStore.accentHex }}
+                                >
+                                  <Plus className="h-3 w-3" />
+                                </button>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveItem(item.uid)}
+                                aria-label="Remove item"
+                                className="rounded-lg p-1 text-[#8A8E86] hover:bg-[#FDF0EB] hover:text-[#B84A27]"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
                             </div>
                           </div>
 
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            <div className="inline-flex items-center rounded-lg border border-[#ECE7DC] bg-white p-0.5">
-                              <button
-                                type="button"
-                                onClick={() => handleStepMatchedQty(item.uid, -1)}
-                                aria-label="Decrease quantity"
-                                className="flex h-6 w-6 items-center justify-center rounded-md text-[#1F241F] hover:bg-[#F8F5EE]"
-                              >
-                                <Minus className="h-3 w-3" />
-                              </button>
-                              <span className="min-w-[46px] px-1 text-center text-[11px] font-bold tabular-nums whitespace-nowrap">
-                                {qtyDisplay}
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => handleStepMatchedQty(item.uid, 1)}
-                                aria-label="Increase quantity"
-                                className="flex h-6 w-6 items-center justify-center rounded-md text-white"
-                                style={{ backgroundColor: activeStore.accentHex }}
-                              >
-                                <Plus className="h-3 w-3" />
-                              </button>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => handleRemoveItem(item.uid)}
-                              aria-label="Remove item"
-                              className="rounded-lg p-1 text-[#8A8E86] hover:bg-[#FDF0EB] hover:text-[#B84A27]"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          </div>
+                          {/* Same product under another name at active shop OR other shops carrying it */}
+                          {needsAlternative &&
+                            (sameProductVariants.length > 0 ||
+                              otherShopsWithProduct.length > 0) && (
+                              <div className="rounded-lg border border-[#EED9B7] bg-[#FEF9EE] p-2 space-y-2">
+                                {sameProductVariants.length > 0 && (
+                                  <div className="space-y-1">
+                                    <p className="text-[10px] font-bold uppercase tracking-wide text-[#8E5B0C]">
+                                      {lang === 'kn'
+                                        ? `ಇದೇ ವಸ್ತು ಬೇರೆ ಹೆಸರಿನಲ್ಲಿ (${activeStore.nameKn})`
+                                        : `Same product under another name at ${activeStore.nameEn}`}
+                                    </p>
+                                    {sameProductVariants.map((alt) => {
+                                      const altCfg = getUnitConfig(alt);
+                                      return (
+                                        <div
+                                          key={alt.id}
+                                          className="flex items-center justify-between gap-2 rounded-md border border-[#EFE3C8] bg-white px-2 py-1.5"
+                                        >
+                                          <div className="flex min-w-0 items-center gap-2">
+                                            <div className="flex h-7 w-7 shrink-0 items-center justify-center overflow-hidden rounded border border-[#F0EBE1] bg-[#FCFBF7]">
+                                              <ProductImage
+                                                src={alt.image}
+                                                alt={alt.nameEn}
+                                                fallbackIconClassName="h-3 w-3 text-[#9EA29A]"
+                                              />
+                                            </div>
+                                            <div className="min-w-0">
+                                              <p className="truncate text-[11px] font-semibold text-[#1F241F]">
+                                                {lang === 'kn' ? alt.nameKn : alt.nameEn}
+                                              </p>
+                                              <p className="text-[10px] text-[#5F645E] tabular-nums">
+                                                {formatPricePerUnit(alt.price, altCfg, lang)}
+                                              </p>
+                                            </div>
+                                          </div>
+                                          <button
+                                            type="button"
+                                            disabled={isShopClosed}
+                                            onClick={() => handleUseAlternative(item.uid, alt)}
+                                            className="shrink-0 rounded-md bg-[#236B48] px-2 py-1 text-[10px] font-semibold text-white hover:bg-[#1B5539] disabled:opacity-45 cursor-pointer"
+                                          >
+                                            {lang === 'kn' ? 'ಸೇರಿಸಿ' : 'Add'}
+                                          </button>
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+
+                                {otherShopsWithProduct.length > 0 && (
+                                  <div className="space-y-1">
+                                    <p className="text-[10px] font-bold uppercase tracking-wide text-[#236B48]">
+                                      {lang === 'kn'
+                                        ? 'ಇದೇ ವಸ್ತು ಲಭ್ಯವಿರುವ ಬೇರೆ ಅಂಗಡಿಗಳು'
+                                        : 'Available at other shop(s)'}
+                                    </p>
+                                    <div className="flex flex-wrap gap-1.5">
+                                      {otherShopsWithProduct.map((m) => (
+                                        <button
+                                          key={`${m.store.id}-${m.product.id}`}
+                                          type="button"
+                                          onClick={() => {
+                                            const payload = analysis.matched
+                                              .filter((x) => x.product)
+                                              .map((x) => ({
+                                                productId:
+                                                  x.uid === item.uid
+                                                    ? m.product.id
+                                                    : x.product!.id,
+                                                quantity: x.quantity,
+                                              }));
+                                            onAddItemsToStore(m.store.id, payload, true, {
+                                              navigateToCatalogue: true,
+                                            });
+                                            onClose();
+                                          }}
+                                          className="inline-flex items-center gap-1 rounded-md border border-[#C5DEC9] bg-white px-2 py-1 text-[10px] font-semibold text-[#1E5C3E] hover:bg-[#EAF5EE] cursor-pointer"
+                                        >
+                                          <Store className="h-3 w-3 shrink-0" />
+                                          <span>
+                                            {lang === 'kn' ? m.store.nameKn : m.store.nameEn} ({m.distanceKm} km)
+                                          </span>
+                                        </button>
+                                      ))}
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            )}
                         </li>
                       );
                     })}
@@ -1009,60 +1352,169 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
                       </span>
                     </p>
                     <div className="space-y-2">
-                      {analysis.unmatched.map((item) => (
-                        <div
-                          key={item.uid}
-                          className="flex flex-col gap-1.5 rounded-lg border border-[#F2D4C8] bg-white p-2"
-                        >
-                          <div className="flex items-center gap-1.5">
-                            <input
-                              type="text"
-                              value={item.rawLine}
-                              onChange={(e) =>
-                                handleFixUnmatchedText(item.uid, e.target.value)
-                              }
-                              aria-label="Edit unmatched grocery item"
-                              className="flex-1 rounded-md border border-[#E5DFD3] bg-[#FCFBF7] px-2 py-1 text-xs text-[#1F241F] focus:border-[#236B48] focus:outline-none"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => handleRemoveItem(item.uid)}
-                              aria-label="Remove unmatched item"
-                              className="rounded-md p-1 text-[#8A8E86] hover:text-[#B84A27]"
-                            >
-                              <X className="h-3.5 w-3.5" />
-                            </button>
-                          </div>
-                          <select
-                            defaultValue=""
-                            onChange={(e) => {
-                              if (e.target.value) {
-                                handleAssignUnmatchedToProduct(
-                                  item.uid,
-                                  e.target.value
-                                );
-                              }
-                            }}
-                            className="w-full rounded-md border border-[#E5DFD3] bg-[#F8F5EE] px-2 py-1 text-[11px] font-medium text-[#474C47] focus:border-[#236B48] focus:outline-none"
+                      {analysis.unmatched.map((item) => {
+                        const sameProductHere = findSameProductVariants(
+                          { rawLine: item.rawLine },
+                          catalog,
+                          activeStore.id,
+                          stockMatrix,
+                          getStockQty,
+                          getUnitConfig,
+                          { excludeProductIds: excludeAlternativeIds, limit: 3 }
+                        );
+                        const otherShopsWithAsked = allShopsInventory
+                          ? findShopsWithAskedProduct(
+                              { rawLine: item.rawLine },
+                              activeStore.id,
+                              stores,
+                              allShopsInventory,
+                              stockMatrix,
+                              getStockQty,
+                              storeDistances,
+                              shopOwnerships,
+                              3
+                            )
+                          : [];
+                        return (
+                          <div
+                            key={item.uid}
+                            className="flex flex-col gap-1.5 rounded-lg border border-[#F2D4C8] bg-white p-2"
                           >
-                            <option value="">
-                              {lang === 'kn'
-                                ? 'ಅಥವಾ ಕ್ಯಾಟಲಾಗ್ ವಸ್ತು ಆಯ್ಕೆಮಾಡಿ...'
-                                : 'Or match to a catalogue item...'}
-                            </option>
-                            {catalog.map((p) => (
-                              <option key={p.id} value={p.id}>
-                                {p.nameEn} ({p.nameKn}) —{' '}
-                                {Boolean(p.priceUnavailable) || p.price <= 0
-                                  ? lang === 'kn'
-                                    ? 'ಸ್ಟಾಕ್ ಇಲ್ಲ'
-                                    : 'OUT OF STOCK'
-                                  : formatPricePerUnit(p.price, getUnitConfig(p), lang)}
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                type="text"
+                                value={item.rawLine}
+                                onChange={(e) =>
+                                  handleFixUnmatchedText(item.uid, e.target.value)
+                                }
+                                aria-label="Edit unmatched grocery item"
+                                className="flex-1 rounded-md border border-[#E5DFD3] bg-[#FCFBF7] px-2 py-1 text-xs text-[#1F241F] focus:border-[#236B48] focus:outline-none"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveItem(item.uid)}
+                                aria-label="Remove unmatched item"
+                                className="rounded-md p-1 text-[#8A8E86] hover:text-[#B84A27]"
+                              >
+                                <X className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+
+                            {sameProductHere.length > 0 && (
+                              <div className="space-y-1 rounded-md border border-[#EED9B7] bg-[#FEF9EE] p-1.5">
+                                <p className="text-[10px] font-bold uppercase tracking-wide text-[#8E5B0C]">
+                                  {lang === 'kn'
+                                    ? 'ಇದೇ ವಸ್ತು ಬೇರೆ ಹೆಸರಿನಲ್ಲಿ ಲಭ್ಯವಿದೆ'
+                                    : 'Same product found under another name'}
+                                </p>
+                                {sameProductHere.map((alt) => (
+                                  <div
+                                    key={alt.id}
+                                    className="flex items-center justify-between gap-2 rounded border border-[#EFE3C8] bg-white px-2 py-1"
+                                  >
+                                    <span className="truncate text-[11px] font-medium text-[#1F241F]">
+                                      {lang === 'kn' ? alt.nameKn : alt.nameEn}{' '}
+                                      <span className="text-[10px] text-[#5F645E] tabular-nums">
+                                        ({formatPricePerUnit(alt.price, getUnitConfig(alt), lang)})
+                                      </span>
+                                    </span>
+                                    <button
+                                      type="button"
+                                      disabled={isShopClosed}
+                                      onClick={() => handleUseAlternative(item.uid, alt)}
+                                      className="shrink-0 rounded bg-[#236B48] px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-[#1B5539] disabled:opacity-45 cursor-pointer"
+                                    >
+                                      {lang === 'kn' ? 'ಸೇರಿಸಿ' : 'Add'}
+                                    </button>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+
+                            {otherShopsWithAsked.length > 0 && (
+                              <div className="space-y-1 rounded-md border border-[#C5DEC9] bg-[#F4FAF6] p-1.5">
+                                <p className="text-[10px] font-bold uppercase tracking-wide text-[#1E5C3E]">
+                                  {lang === 'kn'
+                                    ? 'ಈ ವಸ್ತು ಲಭ್ಯವಿರುವ ಬೇರೆ ಅಂಗಡಿ'
+                                    : 'This product is available at another shop'}
+                                </p>
+                                <div className="flex flex-wrap gap-1.5">
+                                  {otherShopsWithAsked.map((m) => (
+                                    <button
+                                      key={`${m.store.id}-${m.product.id}`}
+                                      type="button"
+                                      onClick={() => {
+                                        const altCfg = getUnitConfig(m.product);
+                                        const qty = parseRequestedQuantityToBaseQty(
+                                          item.requestedValue ?? 1,
+                                          item.requestedUnit ?? '',
+                                          altCfg
+                                        );
+                                        const safeQty = Math.max(
+                                          altCfg.minOrderBaseQty,
+                                          Math.min(qty, m.availQty)
+                                        );
+                                        const payload = [
+                                          ...analysis.matched
+                                            .filter((x) => x.product)
+                                            .map((x) => ({
+                                              productId: x.product!.id,
+                                              quantity: x.quantity,
+                                            })),
+                                          {
+                                            productId: m.product.id,
+                                            quantity: safeQty,
+                                          },
+                                        ];
+                                        onAddItemsToStore(m.store.id, payload, true, {
+                                          navigateToCatalogue: true,
+                                        });
+                                        onClose();
+                                      }}
+                                      className="inline-flex items-center gap-1 rounded border border-[#C5DEC9] bg-white px-2 py-0.5 text-[10px] font-semibold text-[#1E5C3E] hover:bg-[#EAF5EE] cursor-pointer"
+                                    >
+                                      <Store className="h-3 w-3 shrink-0" />
+                                      <span>
+                                        {lang === 'kn' ? m.store.nameKn : m.store.nameEn}:{' '}
+                                        {lang === 'kn' ? m.product.nameKn : m.product.nameEn} ({m.distanceKm} km)
+                                      </span>
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+
+                            <select
+                              defaultValue=""
+                              onChange={(e) => {
+                                if (e.target.value) {
+                                  handleAssignUnmatchedToProduct(
+                                    item.uid,
+                                    e.target.value
+                                  );
+                                }
+                              }}
+                              className="w-full rounded-md border border-[#E5DFD3] bg-[#F8F5EE] px-2 py-1 text-[11px] font-medium text-[#474C47] focus:border-[#236B48] focus:outline-none"
+                            >
+                              <option value="">
+                                {lang === 'kn'
+                                  ? 'ಅಥವಾ ಕ್ಯಾಟಲಾಗ್ ವಸ್ತು ಆಯ್ಕೆಮಾಡಿ...'
+                                  : 'Or match to a catalogue item...'}
                               </option>
-                            ))}
-                          </select>
-                        </div>
-                      ))}
+                              {catalog.map((p) => (
+                                <option key={p.id} value={p.id}>
+                                  {p.nameEn} ({p.nameKn}) —{' '}
+                                  {Boolean(p.priceUnavailable) || p.price <= 0
+                                    ? lang === 'kn'
+                                      ? 'ಸ್ಟಾಕ್ ಇಲ್ಲ'
+                                      : 'OUT OF STOCK'
+                                    : formatPricePerUnit(p.price, getUnitConfig(p), lang)}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
                 )}
@@ -1090,6 +1542,23 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
                         ? `${activeStore.nameKn} ನಲ್ಲಿ ${analysis.missingAtActiveIds.length} ವಸ್ತುಗಳಿಲ್ಲ. ಆರ್ಡರ್ ವಿಭಜಿಸದೆ ಒಂದೇ ಅಂಗಡಿಯಿಂದ (${storeDistances[bestCompleteAltShop.id]} km) ಪೂರ್ಣಗೊಳಿಸಿ.`
                         : `${analysis.missingAtActiveIds.length} item(s) are out of stock or short at ${activeStore.nameEn}. Switch to ${bestCompleteAltShop.nameEn} (${storeDistances[bestCompleteAltShop.id]} km) so your entire order comes from one trusted shop.`}
                     </p>
+                    {openAlternativeShops.length > 1 && (
+                      <div className="flex flex-wrap gap-1.5 pt-1">
+                        {openAlternativeShops.slice(0, 3).map((altShop) => (
+                          <button
+                            key={altShop.id}
+                            type="button"
+                            onClick={() => handleSwitchAndAddComplete(altShop)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-[#DCD5C6] bg-white px-2.5 py-1 text-[10px] font-semibold text-[#1F241F] hover:border-[#236B48] hover:text-[#236B48] cursor-pointer"
+                          >
+                            <Store className="h-3 w-3 shrink-0" />
+                            <span>
+                              {lang === 'kn' ? altShop.nameKn : altShop.nameEn} ({storeDistances[altShop.id]} km)
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <p className="text-[11px] leading-relaxed text-[#6B5038]">
@@ -1162,9 +1631,14 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
                   ? lang === 'kn'
                     ? 'ಅಂಗಡಿ ಮುಚ್ಚಲಾಗಿದೆ'
                     : 'Shop Closed'
-                  : lang === 'kn'
-                    ? `${activeStore.nameKn} ಬುಟ್ಟಿಗೆ ಸೇರಿಸಿ (${pricedAvailableItems.length})`
-                    : `Add ${pricedAvailableItems.length} to ${activeStore.nameEn} Cart`}
+                  : pendingManualAddItems.length === 0 &&
+                      autoAddedProductIds.length > 0
+                    ? lang === 'kn'
+                      ? 'ಮುಗಿದಿದೆ — ಬುಟ್ಟಿ ನೋಡಿ'
+                      : `Done — View Cart (${pricedAvailableItems.length})`
+                    : lang === 'kn'
+                      ? `${activeStore.nameKn} ಬುಟ್ಟಿಗೆ ಸೇರಿಸಿ (${pendingManualAddItems.length > 0 ? pendingManualAddItems.length : pricedAvailableItems.length})`
+                      : `Add ${pendingManualAddItems.length > 0 ? pendingManualAddItems.length : pricedAvailableItems.length} to ${activeStore.nameEn} Cart`}
               </span>
             </button>
           </div>

@@ -50,6 +50,10 @@ service cloud.firestore {
             !('approved' in get(/databases/$(database)/documents/shops/$(shopId)).data)
             || get(/databases/$(database)/documents/shops/$(shopId)).data.approved == true
           )
+          && (
+            !('removedFromWebsite' in get(/databases/$(database)/documents/shops/$(shopId)).data)
+            || get(/databases/$(database)/documents/shops/$(shopId)).data.removedFromWebsite == false
+          )
         );
     }
 
@@ -273,7 +277,7 @@ service cloud.firestore {
           'lat', 'lng', 'placeId', 'registrationType', 'verificationStatus', 'approved',
           'accentHex', 'washHex', 'borderHex', 'badgeBgHex', 'monogram', 'minBasketOrder',
           'deliveryRadiusKm', 'merchantUpiId', 'merchantUpiName',
-          'openingTime', 'closingTime', 'manualStatus', 'createdAt', 'updatedAt'
+          'openingTime', 'closingTime', 'manualStatus', 'removedFromWebsite', 'createdAt', 'updatedAt'
         ])
         && incoming().shopId == shopId
         && isValidShopId(shopId)
@@ -309,6 +313,7 @@ service cloud.firestore {
         && (!('openingTime' in incoming()) || isValidTimeHHMM(incoming().openingTime))
         && (!('closingTime' in incoming()) || isValidTimeHHMM(incoming().closingTime))
         && (!('manualStatus' in incoming()) || incoming().manualStatus in ['auto', 'open', 'closed'])
+        && (!('removedFromWebsite' in incoming()) || incoming().removedFromWebsite is bool)
         && (!('createdAt' in incoming()) || incoming().createdAt == request.time)
         && incoming().updatedAt == request.time;
     }
@@ -342,7 +347,8 @@ service cloud.firestore {
         && (!('merchantUpiName' in incoming().diff(existing()).affectedKeys()) || (incoming().merchantUpiName is string && incoming().merchantUpiName.size() <= 80))
         && (!('openingTime' in incoming().diff(existing()).affectedKeys()) || isValidTimeHHMM(incoming().openingTime))
         && (!('closingTime' in incoming().diff(existing()).affectedKeys()) || isValidTimeHHMM(incoming().closingTime))
-        && (!('manualStatus' in incoming().diff(existing()).affectedKeys()) || incoming().manualStatus in ['auto', 'open', 'closed']);
+        && (!('manualStatus' in incoming().diff(existing()).affectedKeys()) || incoming().manualStatus in ['auto', 'open', 'closed'])
+        && (!('removedFromWebsite' in incoming().diff(existing()).affectedKeys()) || incoming().removedFromWebsite is bool);
     }
 
     function isValidShopPrivateSettings(shopId) {
@@ -690,7 +696,7 @@ service cloud.firestore {
               'areaEn', 'areaKn', 'addressEn', 'addressKn', 'specialtyEn', 'specialtyKn',
               'lat', 'lng', 'placeId', 'verificationStatus', 'approved',
               'minBasketOrder', 'deliveryRadiusKm', 'merchantUpiId', 'merchantUpiName',
-              'openingTime', 'closingTime', 'manualStatus', 'updatedAt'
+              'openingTime', 'closingTime', 'manualStatus', 'removedFromWebsite', 'updatedAt'
             ])
           )
           // Action 1: Verified shop owner updates own shop settings dynamically matched via ownerUid == request.auth.uid
@@ -705,7 +711,7 @@ service cloud.firestore {
               'areaEn', 'areaKn', 'addressEn', 'addressKn', 'specialtyEn', 'specialtyKn',
               'lat', 'lng', 'placeId', 'minBasketOrder', 'deliveryRadiusKm',
               'merchantUpiId', 'merchantUpiName',
-              'openingTime', 'closingTime', 'manualStatus', 'updatedAt'
+              'openingTime', 'closingTime', 'manualStatus', 'removedFromWebsite', 'updatedAt'
             ])
           )
           // Action 2: Unclaimed partner shop slot one-time claim by a verified owner account (existing or created in same tx)
@@ -981,6 +987,36 @@ service cloud.firestore {
         && incoming().customerUid == existing().customerUid
         && incoming().createdAt == existing().createdAt
         && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // ── 6. Dynamically Created Categories (Public Read, Verified Shop Owner Write) ──
+    match /customCategories/{categoryId} {
+      function isValidCustomCategoryDoc() {
+        return isValidId(categoryId)
+          && categoryId.size() <= 80
+          && incoming().keys().hasAll(['id', 'nameEn', 'nameKn', 'nameHi', 'image', 'shopId', 'createdByUid', 'updatedAt'])
+          && incoming().keys().hasOnly(['id', 'nameEn', 'nameKn', 'nameHi', 'image', 'shopId', 'createdByUid', 'updatedAt'])
+          && incoming().id == categoryId
+          && isValidCategory(incoming().nameEn)
+          && incoming().nameKn is string && incoming().nameKn.size() <= 80
+          && incoming().nameHi is string && incoming().nameHi.size() <= 80
+          && incoming().image is string && incoming().image.size() >= 1 && incoming().image.size() <= 300
+          && isValidShopId(incoming().shopId)
+          && incoming().createdByUid == request.auth.uid
+          && incoming().updatedAt == request.time;
+      }
+
+      allow get: if isValidId(categoryId);
+      allow list: if true;
+      allow create: if isSignedIn()
+        && isValidCustomCategoryDoc()
+        && isShopOwner(incoming().shopId);
+      allow update: if isSignedIn()
+        && isValidCustomCategoryDoc()
+        && isShopOwner(incoming().shopId)
+        && incoming().id == existing().id
+        && incoming().nameEn == existing().nameEn;
       allow delete: if false;
     }
   }

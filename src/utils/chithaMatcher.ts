@@ -1,7 +1,17 @@
 import { Product, PRODUCTS, StockMatrix } from '../data/products';
 import { STORES, StoreId, StoreInfo } from '../data/stores';
-import { ProductUnitConfig } from '../types';
-import { normalizeQuery, searchProductsByIdentity } from './productSearch';
+import { buildShopCatalog } from '../services/kiranaDb';
+import {
+  ProductUnitConfig,
+  ShopInventoryRecord,
+  ShopOwnershipDoc,
+} from '../types';
+import {
+  normalizeQuery,
+  resolveStrictSameProducts,
+  searchProductsByIdentity,
+} from './productSearch';
+import { evaluateLiveShopStatus } from './shopHours';
 import {
   deriveDefaultUnitConfig,
   parseRequestedQuantityToBaseQty,
@@ -272,6 +282,197 @@ export function evaluateReviewedItems(
     missingAtActiveIds,
     completeAlternativeShops,
   };
+}
+
+/**
+ * Strictly finds ONLY the exact same asked product listed under another name / brand / variant
+ * at the given shop. NEVER suggests unrelated products from the same category or subcategory.
+ */
+export function findSameProductVariants(
+  target: {
+    product?: Product | null;
+    rawLine: string;
+    quantity?: number;
+  },
+  catalog: Product[],
+  storeId: StoreId,
+  stockMatrix: StockMatrix,
+  getStockQty: StockQtyResolver,
+  getUnitConfig: UnitConfigResolver,
+  options?: {
+    excludeProductIds?: Set<string>;
+    limit?: number;
+  }
+): Product[] {
+  const limit = options?.limit ?? 3;
+  const exclude = options?.excludeProductIds ?? new Set<string>();
+  const source = target.product ?? null;
+
+  let candidates: Product[] = [];
+
+  if (source) {
+    const sourceIdentity = (source.baseIdentity || '').trim().toLowerCase();
+    const sourceNames = new Set(
+      [
+        source.nameEn,
+        source.nameKn,
+        source.nameHi,
+        ...(source.identityTerms ?? []),
+      ]
+        .filter(Boolean)
+        .map(normalizeQuery)
+    );
+
+    candidates = catalog.filter((cand) => {
+      if (cand.id === source.id) return false;
+      const candIdentity = (cand.baseIdentity || '').trim().toLowerCase();
+      if (sourceIdentity && candIdentity && candIdentity === sourceIdentity) {
+        return true;
+      }
+      // Exact alias / other-name match only
+      const candNames = [
+        cand.nameEn,
+        cand.nameKn,
+        cand.nameHi,
+        ...(cand.identityTerms ?? []),
+      ]
+        .filter(Boolean)
+        .map(normalizeQuery);
+      return candNames.some((n) => n && sourceNames.has(n));
+    });
+  } else {
+    const parsed = parseLineQuantity(target.rawLine);
+    candidates = resolveStrictSameProducts(
+      catalog,
+      parsed.cleaned || target.rawLine
+    );
+  }
+
+  const results: { product: Product; hasFullQty: boolean; price: number }[] = [];
+
+  for (const candidate of candidates) {
+    if (exclude.has(candidate.id)) continue;
+    if (candidate.priceUnavailable || candidate.price <= 0) continue;
+    if (!stockMatrix[candidate.id]?.[storeId]) continue;
+
+    const unitCfg = getUnitConfig(candidate);
+    const availQty = getStockQty(candidate.id, storeId);
+    if (availQty < unitCfg.minOrderBaseQty) continue;
+
+    const hasFullQty = target.quantity ? availQty >= target.quantity : true;
+    results.push({ product: candidate, hasFullQty, price: candidate.price });
+  }
+
+  return results
+    .sort((a, b) => Number(b.hasFullQty) - Number(a.hasFullQty) || a.price - b.price)
+    .slice(0, limit)
+    .map((r) => r.product);
+}
+
+export interface AlternativeShopProductMatch {
+  store: StoreInfo;
+  product: Product;
+  availQty: number;
+  distanceKm: number;
+}
+
+/**
+ * Searches ALL other registered open shops' catalogues for the EXACT asked product
+ * (matching either the exact productId or a strict same-product other-name match).
+ * Never suggests unrelated products.
+ */
+export function findShopsWithAskedProduct(
+  target: {
+    product?: Product | null;
+    rawLine: string;
+    quantity?: number;
+  },
+  excludeStoreId: StoreId,
+  storesList: StoreInfo[],
+  allShopsInventory: Record<StoreId, Record<string, ShopInventoryRecord>>,
+  stockMatrix: StockMatrix,
+  getStockQty: StockQtyResolver,
+  distanceOverrides?: Partial<Record<StoreId, number>>,
+  shopOwnerships?: Partial<Record<StoreId, ShopOwnershipDoc>>,
+  limit = 3
+): AlternativeShopProductMatch[] {
+  const source = target.product ?? null;
+  const parsed = parseLineQuantity(target.rawLine);
+  const queryText = parsed.cleaned || target.rawLine;
+  const matches: AlternativeShopProductMatch[] = [];
+
+  for (const store of storesList) {
+    if (store.id === excludeStoreId) continue;
+    if (
+      shopOwnerships &&
+      !evaluateLiveShopStatus(store, shopOwnerships[store.id]).isOpen
+    ) {
+      continue;
+    }
+
+    const storeCatalog = buildShopCatalog(
+      store.id,
+      allShopsInventory[store.id] ?? {}
+    );
+
+    let matchedProd: Product | undefined;
+
+    if (source) {
+      // First check exact same product ID
+      const exact = storeCatalog.find((p) => p.id === source.id);
+      if (exact) {
+        const cfg = deriveDefaultUnitConfig(exact);
+        const avail = getStockQty(exact.id, store.id);
+        const minReq = target.quantity ?? cfg.minOrderBaseQty;
+        if (
+          !exact.priceUnavailable &&
+          exact.price > 0 &&
+          stockMatrix[exact.id]?.[store.id] &&
+          avail >= minReq
+        ) {
+          matchedProd = exact;
+        }
+      }
+      // Fallback strictly to same baseIdentity (same product under another name at that shop)
+      if (!matchedProd) {
+        const sourceIdNorm = (source.baseIdentity || '').trim().toLowerCase();
+        if (sourceIdNorm) {
+          matchedProd = storeCatalog.find((p) => {
+            if ((p.baseIdentity || '').trim().toLowerCase() !== sourceIdNorm) {
+              return false;
+            }
+            if (p.priceUnavailable || p.price <= 0) return false;
+            if (!stockMatrix[p.id]?.[store.id]) return false;
+            const avail = getStockQty(p.id, store.id);
+            const cfg = deriveDefaultUnitConfig(p);
+            return avail >= (target.quantity ?? cfg.minOrderBaseQty);
+          });
+        }
+      }
+    } else {
+      const strictMatches = resolveStrictSameProducts(storeCatalog, queryText);
+      matchedProd = strictMatches.find((p) => {
+        if (p.priceUnavailable || p.price <= 0) return false;
+        if (!stockMatrix[p.id]?.[store.id]) return false;
+        const avail = getStockQty(p.id, store.id);
+        const cfg = deriveDefaultUnitConfig(p);
+        return avail >= (target.quantity ?? cfg.minOrderBaseQty);
+      });
+    }
+
+    if (matchedProd) {
+      matches.push({
+        store,
+        product: matchedProd,
+        availQty: getStockQty(matchedProd.id, store.id),
+        distanceKm: distanceOverrides?.[store.id] ?? store.distanceKm,
+      });
+    }
+  }
+
+  return matches
+    .sort((a, b) => a.distanceKm - b.distanceKm)
+    .slice(0, limit);
 }
 
 export const SAMPLE_CHITHAS = [

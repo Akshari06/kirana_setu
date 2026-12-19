@@ -416,7 +416,7 @@ async function startServer() {
 
   const tmpAssetsRoot = path.join('/tmp', 'kiranasetu-assets');
   async function ensureWritableAssetSubdir(
-    subdir: 'payment-proofs' | 'products'
+    subdir: 'payment-proofs' | 'products' | 'categories'
   ): Promise<string> {
     const primaryDir = path.resolve(__dirname, 'public', 'assets', subdir);
     try {
@@ -1073,6 +1073,1447 @@ async function startServer() {
     }
   });
 
+  // Authenticated Custom Product Image Upload for Shop Owners (stores compact URL path, no raw base64 in Firestore)
+  app.post('/api/catalog/upload-product-image', async (req, res) => {
+    try {
+      const uid = await verifyFirebaseIdTokenUid(req.headers.authorization);
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required to upload a product image.' });
+        return;
+      }
+
+      const { imageBase64, mimeType } = req.body ?? {};
+      if (typeof imageBase64 !== 'string' || imageBase64.trim().length < 32) {
+        res.status(400).json({ error: 'Valid product image data is required.' });
+        return;
+      }
+
+      const allowedMimes = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']);
+      if (typeof mimeType === 'string' && !allowedMimes.has(mimeType.toLowerCase())) {
+        res.status(400).json({ error: 'Only JPG, PNG, or WEBP product images are accepted.' });
+        return;
+      }
+
+      const cleanBase64 = imageBase64
+        .replace(/^data:image\/(jpeg|jpg|png|webp);base64,/i, '')
+        .replace(/\s+/g, '')
+        .trim();
+
+      if (cleanBase64.length > 6 * 1024 * 1024 || !/^[A-Za-z0-9+/=]+$/.test(cleanBase64)) {
+        res.status(400).json({ error: 'Invalid or oversized product image payload.' });
+        return;
+      }
+
+      const imgBuffer = Buffer.from(cleanBase64, 'base64');
+      if (imgBuffer.byteLength < 64 || imgBuffer.byteLength > MAX_PROOF_BINARY_BYTES) {
+        res.status(413).json({ error: 'Product image must be under 4 MB.' });
+        return;
+      }
+
+      const detectedExt = detectAllowedProofImageExt(imgBuffer);
+      if (!detectedExt) {
+        res.status(400).json({ error: 'Uploaded file is not a valid JPG, PNG, or WEBP image.' });
+        return;
+      }
+
+      // Verify uploaded photo is a clean, well-framed product image (no hands, background screens, or cluttered mobile shots)
+      const aiForUpload = getGeminiClient();
+      if (aiForUpload) {
+        const quality = await inspectCleanProductPhoto(aiForUpload, imgBuffer, detectedExt);
+        if (quality && !quality.ok) {
+          res.status(422).json({
+            error:
+              quality.reason ||
+              'Please choose a clean product photo without hands, screens, or cluttered backgrounds so the item is clearly visible.',
+          });
+          return;
+        }
+      }
+
+      const productsDir = await ensureWritableAssetSubdir('products');
+      const safeFilename = `custom_${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}.${detectedExt}`;
+      const destPath = path.resolve(productsDir, safeFilename);
+      if (!destPath.startsWith(productsDir + path.sep)) {
+        res.status(400).json({ error: 'Invalid storage path.' });
+        return;
+      }
+
+      await fs.promises.writeFile(destPath, imgBuffer);
+      res.json({ url: `/assets/products/${safeFilename}` });
+    } catch (err) {
+      console.error('Product image upload error:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: 'Could not upload product image right now.' });
+    }
+  });
+
+  const CATALOG_AUTO_CATEGORIES = [
+    'Rice & Grains',
+    'Atta & Flour',
+    'Pulses & Dals',
+    'Edible Oils & Ghee',
+    'Spices & Masalas',
+    'Biscuits & Bakery',
+    'Snacks & Namkeen',
+    'Chocolates',
+    'Tea, Coffee & Milk Powder',
+    'Sauces & Spreads',
+    'Breakfast & Cereals',
+    'Dry Fruits & Nuts',
+    'Personal Care',
+    'Household & Cleaning',
+    'Pooja & Staples',
+    'Baby Care',
+    'Bathroom Essentials',
+    'Cold Drinks & Juices',
+  ] as const;
+
+  const BUILT_IN_CATEGORY_IMAGE_MAP: Record<string, string> = {
+    'Rice & Grains': '/assets/categories/cat_11_rice_rava_avalakki.jpg',
+    'Atta & Flour': '/assets/categories/cat_07_atta_flour.jpg',
+    'Pulses & Dals': '/assets/categories/cat_12_pulses_grains.jpg',
+    'Edible Oils & Ghee': '/assets/categories/cat_13_edible_oils_ghee.jpg',
+    'Spices & Masalas': '/assets/categories/cat_14_spices_masalas.jpg',
+    'Biscuits & Bakery': '/assets/categories/cat_05_bakery_biscuits.jpg',
+    'Snacks & Namkeen': '/assets/categories/cat_02_snacks_munchies.jpg',
+    'Chocolates': '/assets/categories/cat_chocolates.jpg',
+    'Tea, Coffee & Milk Powder': '/assets/categories/cat_tea_coffee_milk_powder.jpg',
+    'Sauces & Spreads': '/assets/categories/cat_09_sauces_spreads.jpg',
+    'Breakfast & Cereals': '/assets/categories/cat_03_breakfast_cereals.jpg',
+    'Dry Fruits & Nuts': '/assets/categories/cat_dry_fruits_nuts.jpg',
+    'Personal Care': '/assets/categories/cat_personal_care.jpg',
+    'Household & Cleaning': '/assets/categories/cat_household_cleaning.jpg',
+    'Pooja & Staples': '/assets/categories/cat_pooja_essentials.jpg',
+    'Baby Care': '/assets/categories/cat_baby_care.jpg',
+    'Bathroom Essentials': '/assets/categories/cat_bathroom_essentials.jpg',
+    'Cold Drinks & Juices': '/assets/categories/cat_01_cold_drinks_juices.jpg',
+  };
+
+  function slugifyCategoryId(name: string): string {
+    return (
+      name
+        .toLowerCase()
+        .replace(/&/g, ' and ')
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 60) || 'custom-category'
+    );
+  }
+
+  function classifyProductCategoryFallback(nameEn: string): {
+    category: string;
+    categoryKn: string;
+    categoryHi: string;
+    categoryImageQuery: string;
+    isNewCategory: boolean;
+  } {
+    const q = nameEn.toLowerCase();
+    if (/\b(apple|mango|banana|orange|grape|grapes|papaya|guava|pomegranate|watermelon|pineapple|strawberry|blueberry|kiwi|pear|peach|plum|chiku|sapota|custard apple|sitaphal|mosambi|avocado|dragon fruit|lychee|litchi|fig|melon|coconut water|tender coconut|fruit|fruits)\b/.test(q)) {
+      return {
+        category: 'Fresh Fruits',
+        categoryKn: 'ತಾಜಾ ಹಣ್ಣುಗಳು',
+        categoryHi: 'ताजे फल',
+        categoryImageQuery: 'Fruit',
+        isNewCategory: true,
+      };
+    }
+    if (/\b(tomato|potato|onion|carrot|beetroot|beans|cabbage|cauliflower|brinjal|eggplant|okra|ladyfinger|bhindi|spinach|palak|coriander|mint|pudina|ginger|garlic|chilli|chili|capsicum|cucumber|pumpkin|radish|turnip|peas|broccoli|lettuce|drumstick|gourd|methi|mushroom|lemon|lime|vegetable|vegetables|veg)\b/.test(q)) {
+      return {
+        category: 'Fresh Vegetables',
+        categoryKn: 'ತಾಜಾ ತರಕಾರಿಗಳು',
+        categoryHi: 'ताजी सब्जियां',
+        categoryImageQuery: 'Vegetable',
+        isNewCategory: true,
+      };
+    }
+    if (/\b(milk|curd|dahi|yogurt|paneer|butter|cheese|cream|buttermilk|chaas|lassi|egg|eggs|tofu|dairy)\b/.test(q) && !/milk powder|chocolate|biscuit/.test(q)) {
+      return {
+        category: 'Dairy & Eggs',
+        categoryKn: 'ಡೈರಿ ಮತ್ತು ಮೊಟ್ಟೆಗಳು',
+        categoryHi: 'डेयरी और अंडे',
+        categoryImageQuery: 'Dairy product',
+        isNewCategory: true,
+      };
+    }
+    if (/\b(coke|coca cola|pepsi|sprite|fanta|thums up|limca|maaza|slice|frooti|tropicana|real juice|juice|soda|cold drink|soft drink|energy drink|red bull|sting|nimbooz)\b/.test(q)) {
+      return {
+        category: 'Cold Drinks & Juices',
+        categoryKn: 'ತಂಪು ಪಾನೀಯಗಳು ಮತ್ತು ಜ್ಯೂಸ್',
+        categoryHi: 'कोल्ड ड्रिंक और जूस',
+        categoryImageQuery: 'Soft drink',
+        isNewCategory: false,
+      };
+    }
+    if (/\b(salt|turmeric|haldi|chilli powder|masala|garam masala|pepper|jeera|cumin|coriander powder|mustard|hing|saffron|cardamom|elaichi|clove|cinnamon|spice|pickle|sugar|jaggery|gur)\b/.test(q)) {
+      return {
+        category: 'Spices & Masalas',
+        categoryKn: 'ಮಸಾಲೆ ಪದಾರ್ಥಗಳು',
+        categoryHi: 'मसाले',
+        categoryImageQuery: 'Indian spices',
+        isNewCategory: false,
+      };
+    }
+    if (/\b(rice|basmati|sona masoori|poha|avalakki|rava|sooji|suji|vermicelli|semiya|millet|ragi|jowar|quinoa)\b/.test(q)) {
+      return {
+        category: 'Rice & Grains',
+        categoryKn: 'ಅಕ್ಕಿ, ರವೆ ಮತ್ತು ಧಾನ್ಯಗಳು',
+        categoryHi: 'चावल और अनाज',
+        categoryImageQuery: 'Rice',
+        isNewCategory: false,
+      };
+    }
+    if (/\b(atta|wheat|maida|besan|flour|ragi flour|rice flour)\b/.test(q)) {
+      return {
+        category: 'Atta & Flour',
+        categoryKn: 'ಆಟ್ಟಾ ಮತ್ತು ಹಿಟ್ಟು',
+        categoryHi: 'आटा और बेसन',
+        categoryImageQuery: 'Flour',
+        isNewCategory: false,
+      };
+    }
+    if (/\b(dal|toor|moong|urad|chana|masoor|rajma|kabuli|lentil|pulse|sprout)\b/.test(q)) {
+      return {
+        category: 'Pulses & Dals',
+        categoryKn: 'ಬೇಳೆಕಾಳುಗಳು',
+        categoryHi: 'दालें',
+        categoryImageQuery: 'Lentil',
+        isNewCategory: false,
+      };
+    }
+    if (/\b(oil|sunflower|groundnut|mustard oil|coconut oil|olive oil|ghee|vanaspati)\b/.test(q)) {
+      return {
+        category: 'Edible Oils & Ghee',
+        categoryKn: 'ಅಡುಗೆ ಎಣ್ಣೆ ಮತ್ತು ತುಪ್ಪ',
+        categoryHi: 'तेल और घी',
+        categoryImageQuery: 'Cooking oil',
+        isNewCategory: false,
+      };
+    }
+    if (/\b(biscuit|cookie|rusk|cake|bread|bun|pav|bakery|marie|good day|parle|oreo|bourbon)\b/.test(q)) {
+      return {
+        category: 'Biscuits & Bakery',
+        categoryKn: 'ಬಿಸ್ಕತ್ತು ಮತ್ತು ಬೇಕರಿ',
+        categoryHi: 'बिस्कुट और बेकरी',
+        categoryImageQuery: 'Biscuit',
+        isNewCategory: false,
+      };
+    }
+    if (/\b(tea|coffee|chai|bru|nescafe|red label|taj mahal|milk powder|horlicks|bournvita|complan|boost)\b/.test(q)) {
+      return {
+        category: 'Tea, Coffee & Milk Powder',
+        categoryKn: 'ಚಹಾ, ಕಾಫಿ ಮತ್ತು ಹಾಲಿನ ಪುಡಿ',
+        categoryHi: 'चाय, कॉफी और दूध पाउडर',
+        categoryImageQuery: 'Tea and coffee',
+        isNewCategory: false,
+      };
+    }
+    if (/\b(chocolate|cadbury|dairy milk|kitkat|5 star|snickers|ferrero|candy|toffee|sweet)\b/.test(q)) {
+      return {
+        category: 'Chocolates',
+        categoryKn: 'ಚಾಕೊಲೇಟ್‌ಗಳು',
+        categoryHi: 'चॉकलेट',
+        categoryImageQuery: 'Chocolate',
+        isNewCategory: false,
+      };
+    }
+    if (/\b(chips|lays|kurkure|bingo|bhujia|mixture|namkeen|murukku|popcorn|snack|munchies)\b/.test(q)) {
+      return {
+        category: 'Snacks & Namkeen',
+        categoryKn: 'ಸ್ನ್ಯಾಕ್ಸ್ ಮತ್ತು ನಮ್ಕೀನ್',
+        categoryHi: 'स्नैक्स और नमकीन',
+        categoryImageQuery: 'Indian snacks',
+        isNewCategory: false,
+      };
+    }
+    if (/\b(soap|shampoo|toothpaste|toothbrush|face wash|lotion|cream|deodorant|perfume|oil hair|conditioner|body wash|handwash)\b/.test(q)) {
+      return {
+        category: 'Personal Care',
+        categoryKn: 'ವೈಯಕ್ತಿಕ ಆರೈಕೆ',
+        categoryHi: 'पर्सनल केयर',
+        categoryImageQuery: 'Personal care products',
+        isNewCategory: false,
+      };
+    }
+    if (/\b(detergent|surf|ariel|tide|vim|dishwash|harpic|lizol|phenyl|cleaner|bleach|broom|mop|scrubber|mosquito|all out)\b/.test(q)) {
+      return {
+        category: 'Household & Cleaning',
+        categoryKn: 'ಮನೆ ಮತ್ತು ಸ್ವಚ್ಛತೆ',
+        categoryHi: 'घर और सफाई',
+        categoryImageQuery: 'Cleaning products',
+        isNewCategory: false,
+      };
+    }
+    if (/\b(almond|badam|cashew|kaju|pistachio|pista|raisin|kishmish|walnut|akhrot|date|khajoor|dry fruit|peanut|makhana)\b/.test(q)) {
+      return {
+        category: 'Dry Fruits & Nuts',
+        categoryKn: 'ಒಣ ಹಣ್ಣುಗಳು ಮತ್ತು ಬೀಜಗಳು',
+        categoryHi: 'सूखे मेवे',
+        categoryImageQuery: 'Dried fruit',
+        isNewCategory: false,
+      };
+    }
+    if (/\b(noodle|maggi|yippee|pasta|oats|muesli|cornflakes|poha instant|idli mix|dosa mix|upma|cereal)\b/.test(q)) {
+      return {
+        category: 'Breakfast & Cereals',
+        categoryKn: 'ಬ್ರೇಕ್‌ಫಾಸ್ಟ್ ಮತ್ತು ಸಿರಿಧಾನ್ಯ',
+        categoryHi: 'नाश्ता और अनाज',
+        categoryImageQuery: 'Breakfast cereal',
+        isNewCategory: false,
+      };
+    }
+    if (/\b(ketchup|sauce|jam|honey|mayo|mayonnaise|peanut butter|spread|soy sauce|vinegar|chutney)\b/.test(q)) {
+      return {
+        category: 'Sauces & Spreads',
+        categoryKn: 'ಸಾಸ್ ಮತ್ತು ಸ್ಪ್ರೆಡ್‌ಗಳು',
+        categoryHi: 'सॉस और स्प्रेड',
+        categoryImageQuery: 'Condiments',
+        isNewCategory: false,
+      };
+    }
+    if (/\b(diaper|pampers|huggies|baby|cerelac|wipes|baby oil|baby soap|powder)\b/.test(q)) {
+      return {
+        category: 'Baby Care',
+        categoryKn: 'ಶಿಶು ಆರೈಕೆ',
+        categoryHi: 'बेबी केयर',
+        categoryImageQuery: 'Baby care',
+        isNewCategory: false,
+      };
+    }
+    if (/\b(ice cream|kulfi|cone|frozen|peas frozen|fries|nuggets|paratha frozen)\b/.test(q)) {
+      return {
+        category: 'Frozen & Ice Cream',
+        categoryKn: 'ಫ್ರೋಜನ್ ಮತ್ತು ಐಸ್‌ಕ್ರೀಮ್',
+        categoryHi: 'फ्रोजन और आइसक्रीम',
+        categoryImageQuery: 'Ice cream',
+        isNewCategory: true,
+      };
+    }
+    if (/\b(pen|pencil|notebook|book|eraser|sharpener|glue|tape|marker|paper|stationery)\b/.test(q)) {
+      return {
+        category: 'Stationery',
+        categoryKn: 'ಸ್ಟೇಷನರಿ',
+        categoryHi: 'स्टेशनरी',
+        categoryImageQuery: 'Stationery',
+        isNewCategory: true,
+      };
+    }
+    if (/\b(chicken|mutton|fish|prawn|seafood|meat)\b/.test(q)) {
+      return {
+        category: 'Meat & Seafood',
+        categoryKn: 'ಮಾಂಸ ಮತ್ತು ಮೀನು',
+        categoryHi: 'मीट और सीफूड',
+        categoryImageQuery: 'Meat',
+        isNewCategory: true,
+      };
+    }
+    return {
+      category: 'Pooja & Staples',
+      categoryKn: 'ಪೂಜಾ ಸಾಮಗ್ರಿಗಳು',
+      categoryHi: 'पूजा सामग्री',
+      categoryImageQuery: 'Pooja items',
+      isNewCategory: false,
+    };
+  }
+
+  // In-memory caches (avoid redundant Gemini calls & skip already-rejected messy mobile photos)
+  const productTranslationCache = new Map<
+    string,
+    {
+      nameEn: string;
+      nameKn: string;
+      nameHi: string;
+      searchQuery: string;
+      category: string;
+      categoryKn: string;
+      categoryHi: string;
+      categoryImageQuery: string;
+      isNewCategory: boolean;
+    }
+  >();
+  const cleanPhotoVerdictCache = new Map<string, boolean>();
+  const productImageSearchCache = new Map<
+    string,
+    {
+      url: string;
+      source: 'openfoodfacts' | 'wikipedia';
+      matchedName: string;
+      totalMatches: number;
+      currentIndex: number;
+    }
+  >();
+  const categoryImageSearchCache = new Map<
+    string,
+    { slug: string; imageUrl: string; matchedTitle?: string; source: string }
+  >();
+  const offHitsCache = new Map<
+    string,
+    Array<{
+      product_name?: string;
+      image_front_url?: string;
+      image_front_small_url?: string;
+      image_front_thumb_url?: string;
+      brands?: string[] | string;
+      countries_tags?: string[];
+      code?: string;
+    }>
+  >();
+  const wikiCandidatesCache = new Map<string, Array<{ url: string; name: string }>>();
+
+  function setBoundedCache<K, V>(map: Map<K, V>, key: K, value: V, maxSize = 400) {
+    if (map.size >= maxSize) {
+      const oldest = map.keys().next().value;
+      if (oldest !== undefined) map.delete(oldest);
+    }
+    map.set(key, value);
+  }
+
+  const modelCooldownUntil = new Map<string, number>();
+
+  function isRateLimitError(err: unknown): boolean {
+    const msg = err instanceof Error ? err.message : String(err);
+    return (
+      msg.includes('RESOURCE_EXHAUSTED') ||
+      msg.includes('too_many_requests') ||
+      msg.includes('Rate limit exceeded') ||
+      msg.includes('429')
+    );
+  }
+
+  function isModelCoolingDown(model: string): boolean {
+    const until = modelCooldownUntil.get(model);
+    if (!until) return false;
+    if (Date.now() >= until) {
+      modelCooldownUntil.delete(model);
+      return false;
+    }
+    return true;
+  }
+
+  function markModelRateLimited(model: string, err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const isDaily = /per day|daily/i.test(msg);
+    modelCooldownUntil.set(model, Date.now() + (isDaily ? 60 * 60 * 1000 : 2 * 60 * 1000));
+  }
+
+  function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    return Promise.race([
+      promise.finally(() => {
+        if (timer) clearTimeout(timer);
+      }),
+      new Promise<T>((resolve) => {
+        timer = setTimeout(() => resolve(fallback), ms);
+      }),
+    ]);
+  }
+
+  // Batched single-call Gemini Vision selector: inspects up to 3 candidates in parallel inside one fast request
+  async function selectBestCleanPhotoIndex(
+    ai: GoogleGenAI | null,
+    items: Array<{ buffer: Buffer; ext: 'jpg' | 'png' | 'webp' }>,
+    mode: 'product' | 'category'
+  ): Promise<{ bestIndex: number; rejectedIndices: number[] }> {
+    if (items.length === 0) return { bestIndex: -1, rejectedIndices: [] };
+    if (!ai) return { bestIndex: 0, rejectedIndices: [] };
+
+    const criteria =
+      mode === 'product'
+        ? `Pick the BEST CLEAN online grocery product photo.
+Reject any image that has:
+- human hands, fingers, arm, face, or person holding/touching the item
+- phone/computer/TV screen, messy room, kitchen counter, floor, bed, or crowded shop shelf
+- blurry, dark, cropped, sideways, or unreadable product
+- logo-only graphic, diagram, drawing, or text watermark poster
+Accept a clean, bright, sharp product packshot OR clean studio/isolated photo of the fresh fruit/vegetable/staple on a clean/plain/neutral background.`
+        : `Pick the BEST CLEAN grocery category card photograph.
+Reject any image that has:
+- human hands/fingers/selfies holding objects
+- phone/computer screens
+- brand logos, text watermarks, posters, paintings, drawings, maps, or diagrams
+Accept a clean, bright, recognizable photograph showing the grocery category items (fruits, vegetables, dairy, snacks, stationery, etc.).`;
+
+    const inputParts: Array<
+      | { type: 'text'; text: string }
+      | { type: 'image'; mime_type: string; data: string }
+    > = [
+      {
+        type: 'text',
+        text: `${criteria}
+
+You are given ${items.length} candidate image(s), numbered index 0 to ${items.length - 1} in order.
+Return JSON: { "bestIndex": number (-1 if NONE pass), "rejectedIndices": number[] (all indices that fail the cleanliness rules) }. Output JSON only.`,
+      },
+    ];
+
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      const mimeType =
+        item.ext === 'png'
+          ? 'image/png'
+          : item.ext === 'webp'
+            ? 'image/webp'
+            : 'image/jpeg';
+      inputParts.push({ type: 'text', text: `Candidate index ${i}:` });
+      inputParts.push({
+        type: 'image',
+        mime_type: mimeType,
+        data: item.buffer.toString('base64'),
+      });
+    }
+
+    const callPromise = (async () => {
+      const candidatesToTry: Array<{ model: string; useMinimalThinking: boolean }> = [
+        { model: 'gemini-3.5-flash-lite', useMinimalThinking: false },
+        { model: 'gemini-helium', useMinimalThinking: true },
+      ];
+      for (const attempt of candidatesToTry) {
+        if (isModelCoolingDown(attempt.model)) continue;
+        try {
+          const interaction = await ai.interactions.create({
+            model: attempt.model,
+            store: false,
+            ...(attempt.useMinimalThinking
+              ? { generation_config: { thinking_level: 'minimal' } }
+              : {}),
+            input: inputParts,
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: {
+                type: 'object',
+                properties: {
+                  bestIndex: { type: 'integer' },
+                  rejectedIndices: {
+                    type: 'array',
+                    items: { type: 'integer' },
+                  },
+                },
+                required: ['bestIndex', 'rejectedIndices'],
+              },
+            },
+          });
+          const text = interaction.output_text?.trim();
+          if (!text) continue;
+          const parsed = JSON.parse(text) as {
+            bestIndex?: number;
+            rejectedIndices?: number[];
+          };
+          const rawBest = Number.isInteger(parsed.bestIndex) ? Number(parsed.bestIndex) : -1;
+          const bestIndex = rawBest >= 0 && rawBest < items.length ? rawBest : -1;
+          const rejectedIndices = Array.isArray(parsed.rejectedIndices)
+            ? parsed.rejectedIndices.filter(
+                (n) => Number.isInteger(n) && n >= 0 && n < items.length && n !== bestIndex
+              )
+            : [];
+          return { bestIndex, rejectedIndices };
+        } catch (err) {
+          if (isRateLimitError(err)) {
+            markModelRateLimited(attempt.model, err);
+            continue;
+          }
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED')) {
+            break;
+          }
+        }
+      }
+      // On transient/rate-limit Vision API error, do not stall the user — accept first candidate
+      return { bestIndex: 0, rejectedIndices: [] };
+    })();
+
+    return withTimeout(callPromise, 5500, { bestIndex: 0, rejectedIndices: [] });
+  }
+
+  async function downloadImageCandidate(
+    url: string,
+    minBytes = 600,
+    timeoutMs = 3800
+  ): Promise<{ buffer: Buffer; ext: 'jpg' | 'png' | 'webp' } | null> {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const resp = await fetch(url, {
+        signal: ctrl.signal,
+        headers: { 'User-Agent': 'KiranaSetu/1.0' },
+      });
+      if (!resp.ok) return null;
+      const buf = Buffer.from(await resp.arrayBuffer());
+      if (buf.byteLength < minBytes || buf.byteLength > MAX_PROOF_BINARY_BYTES) return null;
+      const ext = detectAllowedProofImageExt(buf);
+      if (!ext) return null;
+      return { buffer: buf, ext };
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function inspectCleanProductPhoto(
+    ai: GoogleGenAI,
+    imgBuffer: Buffer,
+    ext: 'jpg' | 'png' | 'webp'
+  ): Promise<{ ok: boolean; reason: string } | null> {
+    const mimeType =
+      ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
+    const prompt = `Inspect this image for an online grocery store product card.
+Evaluate STRICTLY:
+1. hasHandsOrPerson: true if ANY human hand, fingers, arm, face, or body part is visible holding or touching the item.
+2. hasScreenOrClutter: true if this looks like a mobile snapshot showing a computer/phone/TV screen, messy table, kitchen counter, floor, bed, wall, shop shelf with other distracting items, or strong shadows/glare.
+3. itemClearlyVisible: true ONLY if the single main grocery product/package is upright (or properly oriented), in focus, well-lit, and completely/clearly visible so shoppers instantly recognize it.
+4. isCleanBackground: true ONLY if the background is clean, plain, white, neutral, or professional studio product photography (not a casual handheld mobile photo).
+
+Return JSON only with a brief plain-English reason if rejected.`;
+
+    const schema = {
+      type: 'object',
+      properties: {
+        hasHandsOrPerson: { type: 'boolean' },
+        hasScreenOrClutter: { type: 'boolean' },
+        itemClearlyVisible: { type: 'boolean' },
+        isCleanBackground: { type: 'boolean' },
+        reason: { type: 'string' },
+      },
+      required: [
+        'hasHandsOrPerson',
+        'hasScreenOrClutter',
+        'itemClearlyVisible',
+        'isCleanBackground',
+        'reason',
+      ],
+    };
+
+    try {
+      const visionModels: Array<{ model: string; useMinimalThinking: boolean }> = [
+        { model: 'gemini-3.5-flash-lite', useMinimalThinking: false },
+        { model: 'gemini-helium', useMinimalThinking: true },
+      ];
+      let text = '';
+      for (const attempt of visionModels) {
+        if (isModelCoolingDown(attempt.model)) continue;
+        try {
+          const interaction = await ai.interactions.create({
+            model: attempt.model,
+            store: false,
+            ...(attempt.useMinimalThinking
+              ? { generation_config: { thinking_level: 'minimal' } }
+              : {}),
+            input: [
+              {
+                type: 'image',
+                mime_type: mimeType,
+                data: imgBuffer.toString('base64'),
+              },
+              { type: 'text', text: prompt },
+            ],
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema,
+            },
+          });
+          text = interaction.output_text?.trim() || '';
+          if (text) break;
+        } catch (err) {
+          if (isRateLimitError(err)) {
+            markModelRateLimited(attempt.model, err);
+            continue;
+          }
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED')) {
+            break;
+          }
+        }
+      }
+      if (!text) return null;
+      const verdict = JSON.parse(text) as {
+        hasHandsOrPerson?: boolean;
+        hasScreenOrClutter?: boolean;
+        itemClearlyVisible?: boolean;
+        isCleanBackground?: boolean;
+        reason?: string;
+      };
+      const ok =
+        verdict.hasHandsOrPerson === false &&
+        verdict.hasScreenOrClutter === false &&
+        verdict.itemClearlyVisible === true &&
+        verdict.isCleanBackground === true;
+
+      let reason = '';
+      if (!ok) {
+        if (verdict.hasHandsOrPerson) {
+          reason = 'Hands or fingers detected in the photo. Please use a clean product image without hands holding the item.';
+        } else if (verdict.hasScreenOrClutter) {
+          reason = 'Background screen or cluttered mobile background detected. Please use a clean, plain-background product photo.';
+        } else if (!verdict.itemClearlyVisible) {
+          reason = 'The product is not clearly visible or properly framed. Please use a sharp front-facing product photo.';
+        } else {
+          reason =
+            (verdict.reason && verdict.reason.trim().slice(0, 140)) ||
+            'Please use a clean studio-style product photo on a plain background.';
+        }
+      }
+      return { ok, reason };
+    } catch {
+      return null;
+    }
+  }
+
+  function stripPackSizeForPhotoSearch(raw: string): string {
+    return raw
+      .replace(/\b\d+(\.\d+)?\s*(kg|kgs|g|gm|gms|gram|grams|l|ltr|ltrs|litre|litres|ml|pcs|pc|pack|packs|pkt|pkts|bottle|pouch|jar|tin|box|dozen|dz|unit|units|x\d+)\b/gi, ' ')
+      .replace(/\b(pack of \d+|fresh|organic|premium|economy|family|jumbo|super|new|combo|offer|value)\b/gi, ' ')
+      .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  // Authenticated Product Name Auto-Translation (English <-> Kannada <-> Hindi) + Auto-Category Selection
+  app.post('/api/catalog/translate-product-name', async (req, res) => {
+    try {
+      const uid = await verifyFirebaseIdTokenUid(req.headers.authorization);
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required to translate product names.' });
+        return;
+      }
+
+      const rawName = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 120) : '';
+      const rawLang = typeof req.body?.sourceLang === 'string' ? req.body.sourceLang.trim().toLowerCase() : 'en';
+      const sourceLang: 'en' | 'kn' | 'hi' =
+        rawLang === 'kn' || rawLang === 'hi' ? rawLang : 'en';
+      const extraExistingCategories: string[] = Array.isArray(req.body?.existingCategories)
+        ? req.body.existingCategories
+            .filter((c: unknown): c is string => typeof c === 'string' && c.trim().length >= 2 && c.trim().length <= 80)
+            .map((c: string) => c.trim())
+            .slice(0, 40)
+        : [];
+
+      const availableCategoryMap = new Map<string, string>();
+      for (const c of CATALOG_AUTO_CATEGORIES) {
+        availableCategoryMap.set(c.toLowerCase(), c);
+      }
+      for (const c of extraExistingCategories) {
+        if (c !== 'All' && c !== 'Needs Classification' && c !== 'Needs Review') {
+          if (!availableCategoryMap.has(c.toLowerCase())) {
+            availableCategoryMap.set(c.toLowerCase(), c);
+          }
+        }
+      }
+      const allExistingCategories = Array.from(availableCategoryMap.values());
+
+      if (rawName.length < 2) {
+        res.status(400).json({ error: 'Product name must be at least 2 characters.' });
+        return;
+      }
+
+      const catSig = crypto
+        .createHash('sha1')
+        .update(allExistingCategories.map((c) => c.toLowerCase()).sort().join('|'))
+        .digest('hex')
+        .slice(0, 8);
+      const cacheKey = `${sourceLang}:${rawName.toLowerCase()}:${catSig}`;
+      const cached = productTranslationCache.get(cacheKey);
+      if (cached) {
+        res.json({ ...cached, translated: true, cached: true });
+        return;
+      }
+
+      const ai = getGeminiClient();
+      if (!ai) {
+        const fb = classifyProductCategoryFallback(rawName);
+        res.json({
+          nameEn: rawName,
+          nameKn: rawName,
+          nameHi: rawName,
+          searchQuery: stripPackSizeForPhotoSearch(rawName) || rawName,
+          ...fb,
+          translated: false,
+        });
+        return;
+      }
+
+      const prompt = `You are a grocery catalog translator and smart category classifier for KiranaSetu in Bengaluru, India.
+Given a single product name entered in "${sourceLang}" (${sourceLang === 'kn' ? 'Kannada' : sourceLang === 'hi' ? 'Hindi' : 'English'}):
+"${rawName}"
+
+Return natural, accurate, concise grocery product names in all three languages AND choose the best category:
+- nameEn: Clean English grocery product name (keep Indian brand names like Amul, Maggi, Tata, Bru, Parle-G, Aashirvaad, Surf Excel exact; translate generic food items like ತೊಗರಿ ಬೇಳೆ -> Toor Dal, ಮಾವು -> Mango, ಟೊಮೆಟೊ -> Tomato, ಹಾಲು -> Milk).
+- nameKn: Natural Kannada script name (use common Bengaluru kirana terms; transliterate brand names naturally into Kannada script).
+- nameHi: Natural Hindi Devanagari script name (use common Indian kirana terms; transliterate brand names naturally into Hindi).
+- searchQuery: 1-3 simple English words (brand + product type, no weights/pack sizes) ideal for searching a grocery photo database (e.g. "Amul Butter", "Tata Salt", "Mango", "Tomato", "Apple", "Coca Cola").
+- category: FIRST check if the product genuinely belongs to one of these EXISTING categories:
+${allExistingCategories.map((c) => `  - "${c}"`).join('\n')}
+  - IMPORTANT: Do NOT force fresh fruits (apple, mango, banana, orange, grapes, etc.), fresh vegetables (tomato, potato, onion, etc.), dairy & eggs (milk, curd, paneer, eggs), ice cream, meat/seafood, stationery, flowers, or pet supplies into "Pooja & Staples" or any unrelated category!
+  - If an EXISTING category is an accurate match (for example Tata Salt -> "Spices & Masalas", Coca Cola -> "Cold Drinks & Juices", Maggi -> "Breakfast & Cereals", Soap -> "Personal Care"), pick that EXACT existing category name and set isNewCategory: false.
+  - If NO existing category is a genuinely good match, CREATE a clean, concise, shopper-friendly new category name in English (2-3 words Title Case, e.g. "Fresh Fruits", "Fresh Vegetables", "Dairy & Eggs", "Frozen & Ice Cream", "Meat & Seafood", "Stationery", "Pet Supplies", "Flowers & Plants") and set isNewCategory: true.
+- categoryKn: Natural Kannada label for the chosen/new category.
+- categoryHi: Natural Hindi label for the chosen/new category.
+- categoryImageQuery: 1-3 simple English words representing the category for finding a clean real photograph (e.g. "Fruit", "Vegetable", "Dairy product", "Ice cream", "Stationery").
+- isNewCategory: boolean (true ONLY when creating a category not listed in the existing list above).
+
+Keep every name under 80 characters. Output JSON only.`;
+
+      const schema = {
+        type: 'object',
+        properties: {
+          nameEn: { type: 'string' },
+          nameKn: { type: 'string' },
+          nameHi: { type: 'string' },
+          searchQuery: { type: 'string' },
+          category: { type: 'string' },
+          categoryKn: { type: 'string' },
+          categoryHi: { type: 'string' },
+          categoryImageQuery: { type: 'string' },
+          isNewCategory: { type: 'boolean' },
+        },
+        required: [
+          'nameEn',
+          'nameKn',
+          'nameHi',
+          'searchQuery',
+          'category',
+          'categoryKn',
+          'categoryHi',
+          'categoryImageQuery',
+          'isNewCategory',
+        ],
+      };
+
+      const modelsToTry: Array<{ model: string; useMinimalThinking: boolean }> = [
+        { model: 'gemini-3.5-flash-lite', useMinimalThinking: false },
+        { model: 'gemini-helium', useMinimalThinking: true },
+      ];
+
+      type ParsedTranslation = {
+        nameEn?: string;
+        nameKn?: string;
+        nameHi?: string;
+        searchQuery?: string;
+        category?: string;
+        categoryKn?: string;
+        categoryHi?: string;
+        categoryImageQuery?: string;
+        isNewCategory?: boolean;
+      };
+      let parsed: ParsedTranslation | null = null;
+      let lastErr: unknown = null;
+
+      for (const attempt of modelsToTry) {
+        if (isModelCoolingDown(attempt.model)) continue;
+        try {
+          const interaction = await ai.interactions.create({
+            model: attempt.model,
+            input: prompt,
+            store: false,
+            ...(attempt.useMinimalThinking
+              ? { generation_config: { thinking_level: 'minimal' } }
+              : {}),
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema,
+            },
+          });
+          const text = interaction.output_text?.trim();
+          if (text) {
+            parsed = JSON.parse(text) as ParsedTranslation;
+            break;
+          }
+        } catch (err) {
+          lastErr = err;
+          if (isRateLimitError(err)) {
+            markModelRateLimited(attempt.model, err);
+            continue;
+          }
+          const msg = err instanceof Error ? err.message : String(err);
+          if (
+            msg.includes('API_KEY_INVALID') ||
+            msg.includes('PERMISSION_DENIED')
+          ) {
+            break;
+          }
+        }
+      }
+
+      if (!parsed) {
+        console.warn('Product name translation fallback:', lastErr instanceof Error ? lastErr.message : lastErr);
+        const fb = classifyProductCategoryFallback(rawName);
+        res.json({
+          nameEn: rawName,
+          nameKn: rawName,
+          nameHi: rawName,
+          searchQuery: stripPackSizeForPhotoSearch(rawName) || rawName,
+          ...fb,
+          translated: false,
+        });
+        return;
+      }
+
+      const nameEn = (sourceLang === 'en' ? rawName : (parsed.nameEn || rawName)).trim().slice(0, 120);
+      const rawCategory = (parsed.category || '').trim().slice(0, 60);
+      const lowerRawCat = rawCategory.toLowerCase();
+      const matchedExisting = availableCategoryMap.get(lowerRawCat);
+
+      let finalCategory = matchedExisting || rawCategory;
+      let finalCategoryKn = (parsed.categoryKn || finalCategory).trim().slice(0, 80);
+      let finalCategoryHi = (parsed.categoryHi || finalCategory).trim().slice(0, 80);
+      let finalImageQuery = (parsed.categoryImageQuery || finalCategory).trim().slice(0, 60);
+      let isNewCategory = !matchedExisting && Boolean(rawCategory.length >= 2);
+
+      // Guard against bad/empty/hidden categories returned by the model
+      if (
+        !finalCategory ||
+        finalCategory.length < 2 ||
+        finalCategory === 'All' ||
+        finalCategory === 'Needs Classification' ||
+        finalCategory === 'Needs Review'
+      ) {
+        const fb = classifyProductCategoryFallback(nameEn);
+        finalCategory = availableCategoryMap.get(fb.category.toLowerCase()) || fb.category;
+        finalCategoryKn = fb.categoryKn;
+        finalCategoryHi = fb.categoryHi;
+        finalImageQuery = fb.categoryImageQuery;
+        isNewCategory = !availableCategoryMap.has(finalCategory.toLowerCase());
+      }
+
+      const result = {
+        nameEn,
+        nameKn: (sourceLang === 'kn' ? rawName : (parsed.nameKn || nameEn)).trim().slice(0, 120),
+        nameHi: (sourceLang === 'hi' ? rawName : (parsed.nameHi || nameEn)).trim().slice(0, 120),
+        searchQuery: stripPackSizeForPhotoSearch(parsed.searchQuery || nameEn).slice(0, 80) || nameEn,
+        category: finalCategory,
+        categoryKn: finalCategoryKn,
+        categoryHi: finalCategoryHi,
+        categoryImageQuery: finalImageQuery,
+        isNewCategory,
+      };
+
+      if (productTranslationCache.size > 300) {
+        const oldest = productTranslationCache.keys().next().value;
+        if (oldest) productTranslationCache.delete(oldest);
+      }
+      productTranslationCache.set(cacheKey, result);
+
+      res.json({ ...result, translated: true });
+    } catch (err) {
+      console.error('Translate product name error:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: 'Could not translate product name right now.' });
+    }
+  });
+
+  // Shared helper: query Wikipedia pageimages for clean real photos (ideal for fruits, vegetables, dairy, categories)
+  async function queryWikipediaPhotoCandidates(
+    term: string,
+    limit = 6
+  ): Promise<Array<{ url: string; name: string }>> {
+    const clean = term.trim();
+    if (clean.length < 2) return [];
+    const cacheKey = `${clean.toLowerCase()}|${limit}`;
+    const cached = wikiCandidatesCache.get(cacheKey);
+    if (cached) return cached;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 4000);
+    try {
+      const apiUrl = `https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrlimit=${Math.min(8, Math.max(2, limit))}&gsrsearch=${encodeURIComponent(clean)}&prop=pageimages&piprop=thumbnail&pithumbsize=480&format=json`;
+      const resp = await fetch(apiUrl, {
+        signal: controller.signal,
+        headers: { 'User-Agent': 'KiranaSetu/1.0 (https://kiranasetu.app; catalog image lookup)' },
+      });
+      if (!resp.ok) return [];
+      const data = (await resp.json()) as {
+        query?: {
+          pages?: Record<
+            string,
+            {
+              title?: string;
+              index?: number;
+              thumbnail?: { source?: string; width?: number; height?: number };
+            }
+          >;
+        };
+      };
+      const pages = Object.values(data.query?.pages ?? {}).sort(
+        (a, b) => (a.index ?? 99) - (b.index ?? 99)
+      );
+      const bannedTitleRe = /\b(logo|flag|icon|map|chart|diagram|painting|maggot|disease|virus|list of|company|corporation|history|museum|festival|forbidden)\b/i;
+      const out: Array<{ url: string; name: string }> = [];
+      for (const p of pages) {
+        const title = (p.title ?? '').trim();
+        const src = (p.thumbnail?.source ?? '').trim();
+        if (!src || !title || bannedTitleRe.test(title)) continue;
+        if (/\.svg(\.png)?(\?|$)/i.test(src)) continue;
+        let parsedUrl: URL;
+        try {
+          parsedUrl = new URL(src);
+        } catch {
+          continue;
+        }
+        if (
+          parsedUrl.protocol !== 'https:' ||
+          (parsedUrl.hostname !== 'upload.wikimedia.org' &&
+            parsedUrl.hostname !== 'thumb.wikimedia.org')
+        ) {
+          continue;
+        }
+        out.push({ url: src, name: title });
+      }
+      setBoundedCache(wikiCandidatesCache, cacheKey, out, 300);
+      return out;
+    } catch {
+      return [];
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  async function inspectCleanCategoryPhoto(
+    ai: GoogleGenAI,
+    imgBuffer: Buffer,
+    ext: 'jpg' | 'png' | 'webp'
+  ): Promise<boolean> {
+    const mimeType =
+      ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
+    try {
+      if (isModelCoolingDown('gemini-3.5-flash-lite')) return true;
+      const interaction = await ai.interactions.create({
+        model: 'gemini-3.5-flash-lite',
+        store: false,
+        input: [
+          {
+            type: 'image',
+            mime_type: mimeType,
+            data: imgBuffer.toString('base64'),
+          },
+          {
+            type: 'text',
+            text: `Inspect this image for a grocery category card in an online store.
+Return ok=true ONLY if it is a clean, bright, recognizable photograph showing the grocery category items (fruits, vegetables, dairy, snacks, stationery, etc.) with NO brand logos, NO text watermarks/posters, NO paintings/drawings/diagrams, NO phone/computer screens, and NO selfies or close-up hands holding objects. Output JSON only.`,
+          },
+        ],
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              ok: { type: 'boolean' },
+            },
+            required: ['ok'],
+          },
+        },
+      });
+      const text = interaction.output_text?.trim();
+      if (!text) return true;
+      const parsed = JSON.parse(text) as { ok?: boolean };
+      return parsed.ok !== false;
+    } catch {
+      return true;
+    }
+  }
+
+  // Authenticated Clean Category Photo Lookup & Local Caching (batched parallel download + single-call Vision selection)
+  app.post('/api/catalog/find-category-image', async (req, res) => {
+    try {
+      const uid = await verifyFirebaseIdTokenUid(req.headers.authorization);
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required to fetch category photos.' });
+        return;
+      }
+
+      const categoryName =
+        typeof req.body?.categoryName === 'string'
+          ? req.body.categoryName.trim().slice(0, 80)
+          : '';
+      const imageQuery =
+        typeof req.body?.imageQuery === 'string' && req.body.imageQuery.trim()
+          ? req.body.imageQuery.trim().slice(0, 80)
+          : categoryName;
+
+      if (categoryName.length < 2) {
+        res.status(400).json({ error: 'Category name is required.' });
+        return;
+      }
+
+      const lowerCatName = categoryName.toLowerCase();
+      const builtInEntry = Object.entries(BUILT_IN_CATEGORY_IMAGE_MAP).find(
+        ([k]) => k.toLowerCase() === lowerCatName
+      );
+      const slug = slugifyCategoryId(categoryName);
+      if (builtInEntry) {
+        res.json({ slug, imageUrl: builtInEntry[1], source: 'builtin' });
+        return;
+      }
+
+      const cachedCat = categoryImageSearchCache.get(slug);
+      if (cachedCat) {
+        res.json(cachedCat);
+        return;
+      }
+
+      const categoriesDir = await ensureWritableAssetSubdir('categories');
+      for (const ext of ['jpg', 'png', 'webp']) {
+        const existingPath = path.resolve(categoriesDir, `auto_${slug}.${ext}`);
+        if (existingPath.startsWith(categoriesDir + path.sep) && fs.existsSync(existingPath)) {
+          const hit = {
+            slug,
+            imageUrl: `/assets/categories/auto_${slug}.${ext}`,
+            source: 'cached',
+          };
+          setBoundedCache(categoryImageSearchCache, slug, hit, 200);
+          res.json(hit);
+          return;
+        }
+      }
+
+      const ai = getGeminiClient();
+      const queries = Array.from(
+        new Set(
+          [
+            imageQuery,
+            categoryName.replace(/\bfresh\b/gi, '').trim(),
+            categoryName.split(/[&,]/)[0]?.trim() || '',
+          ].filter((q) => q.length >= 2)
+        )
+      ).slice(0, 2);
+
+      // Query Wikipedia terms in parallel for fast turnaround
+      const candidateLists = await Promise.all(
+        queries.map((q) => queryWikipediaPhotoCandidates(q, 5))
+      );
+      const seenUrls = new Set<string>();
+      const wikiCandidates: Array<{ url: string; name: string; hash: string }> = [];
+      for (const list of candidateLists) {
+        for (const c of list) {
+          if (seenUrls.has(c.url)) continue;
+          const hash = crypto.createHash('sha1').update(c.url).digest('hex').slice(0, 14);
+          if (cleanPhotoVerdictCache.get(`cat:${hash}`) === false) continue;
+          seenUrls.add(c.url);
+          wikiCandidates.push({ ...c, hash });
+        }
+      }
+
+      // Download & inspect in parallel batches of 3 (1 Gemini call per batch)
+      for (let i = 0; i < Math.min(6, wikiCandidates.length); i += 3) {
+        const batch = wikiCandidates.slice(i, i + 3);
+        const downloaded = await Promise.all(
+          batch.map((c) => downloadImageCandidate(c.url, 1200, 3800))
+        );
+        const valid: Array<{
+          candidate: (typeof batch)[number];
+          buffer: Buffer;
+          ext: 'jpg' | 'png' | 'webp';
+        }> = [];
+        for (let j = 0; j < batch.length; j++) {
+          const d = downloaded[j];
+          if (d) valid.push({ candidate: batch[j], buffer: d.buffer, ext: d.ext });
+        }
+        if (valid.length === 0) continue;
+
+        const { bestIndex, rejectedIndices } = await selectBestCleanPhotoIndex(
+          ai,
+          valid.map((v) => ({ buffer: v.buffer, ext: v.ext })),
+          'category'
+        );
+        for (const rIdx of rejectedIndices) {
+          setBoundedCache(cleanPhotoVerdictCache, `cat:${valid[rIdx].candidate.hash}`, false, 600);
+        }
+        if (bestIndex >= 0 && valid[bestIndex]) {
+          const winner = valid[bestIndex];
+          setBoundedCache(cleanPhotoVerdictCache, `cat:${winner.candidate.hash}`, true, 600);
+          const safeFilename = `auto_${slug}.${winner.ext}`;
+          const destPath = path.resolve(categoriesDir, safeFilename);
+          if (!destPath.startsWith(categoriesDir + path.sep)) continue;
+          await fs.promises.writeFile(destPath, winner.buffer);
+          const payload = {
+            slug,
+            imageUrl: `/assets/categories/${safeFilename}`,
+            matchedTitle: winner.candidate.name,
+            source: 'wikipedia',
+          };
+          setBoundedCache(categoryImageSearchCache, slug, payload, 200);
+          res.json(payload);
+          return;
+        }
+      }
+
+      res.json({ slug, imageUrl: null, source: 'none' });
+    } catch (err) {
+      console.error('Find category image error:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: 'Could not create category photo right now.' });
+    }
+  });
+
+  // Authenticated Clean Studio Product Photo Lookup & Local Caching (parallel Open Food Facts + Wikipedia, batched Vision selection)
+  app.post('/api/catalog/find-product-image', async (req, res) => {
+    try {
+      const uid = await verifyFirebaseIdTokenUid(req.headers.authorization);
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required to fetch product photos.' });
+        return;
+      }
+
+      const rawQuery = typeof req.body?.query === 'string' ? req.body.query.trim().slice(0, 120) : '';
+      const skip = Number.isFinite(Number(req.body?.skip)) ? Math.max(0, Math.floor(Number(req.body.skip))) : 0;
+
+      const cleanedQuery = stripPackSizeForPhotoSearch(rawQuery);
+      if (cleanedQuery.length < 2) {
+        res.status(400).json({ error: 'Product name is required to find a photo.' });
+        return;
+      }
+
+      const resultCacheKey = `${cleanedQuery.toLowerCase()}|${skip}`;
+      const cachedResult = productImageSearchCache.get(resultCacheKey);
+      if (cachedResult) {
+        res.json(cachedResult);
+        return;
+      }
+
+      const tokenize = (s: string) =>
+        s
+          .toLowerCase()
+          .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+          .split(/\s+/)
+          .filter((t) => t.length >= 2);
+
+      const queryTokens = tokenize(cleanedQuery);
+
+      async function queryOpenFoodFacts(term: string) {
+        const key = term.toLowerCase();
+        const cachedHits = offHitsCache.get(key);
+        if (cachedHits) return cachedHits;
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 3800);
+        try {
+          const url = `https://search.openfoodfacts.org/search?q=${encodeURIComponent(term)}&page_size=16&fields=product_name,image_front_url,image_front_small_url,image_front_thumb_url,brands,countries_tags,code`;
+          const resp = await fetch(url, {
+            signal: controller.signal,
+            headers: { 'User-Agent': 'KiranaSetu/1.0 (Grocery Catalog Image Lookup)' },
+          });
+          if (!resp.ok) return [];
+          const data = (await resp.json()) as {
+            hits?: Array<{
+              product_name?: string;
+              image_front_url?: string;
+              image_front_small_url?: string;
+              image_front_thumb_url?: string;
+              brands?: string[] | string;
+              countries_tags?: string[];
+              code?: string;
+            }>;
+          };
+          const list = Array.isArray(data.hits) ? data.hits : [];
+          setBoundedCache(offHitsCache, key, list, 300);
+          return list;
+        } catch {
+          return [];
+        } finally {
+          clearTimeout(timeout);
+        }
+      }
+
+      const strippedWikiQuery = cleanedQuery
+        .replace(/\bfresh\b|\borganic\b|\blocal\b|\bindian\b/gi, '')
+        .trim();
+
+      // Run Open Food Facts & Wikipedia candidate lookups IN PARALLEL (saves a full round-trip on fruits/veggies/loose items!)
+      const [initialHits, wikiRawCandidates] = await Promise.all([
+        queryOpenFoodFacts(cleanedQuery),
+        queryWikipediaPhotoCandidates(strippedWikiQuery || cleanedQuery, 5),
+      ]);
+
+      let hits = initialHits;
+      const buildScored = (
+        rawHits: typeof hits,
+        tokens: string[]
+      ) => {
+        const seen = new Set<string>();
+        const scored: Array<{ url: string; name: string; score: number; hash: string }> = [];
+        for (const hit of rawHits) {
+          // Prefer compact 400px packshot thumbnail (~10x faster download & Vision upload) over multi-MB raw image
+          const candidateUrl =
+            (typeof hit.image_front_small_url === 'string' && hit.image_front_small_url.trim()) ||
+            (typeof hit.image_front_url === 'string' && hit.image_front_url.trim()) ||
+            (typeof hit.image_front_thumb_url === 'string' && hit.image_front_thumb_url.trim()) ||
+            '';
+          if (!candidateUrl || seen.has(candidateUrl)) continue;
+          let parsedUrl: URL;
+          try {
+            parsedUrl = new URL(candidateUrl);
+          } catch {
+            continue;
+          }
+          if (parsedUrl.protocol !== 'https:' || parsedUrl.hostname !== 'images.openfoodfacts.org') {
+            continue;
+          }
+          const brandStr = Array.isArray(hit.brands)
+            ? hit.brands.join(' ')
+            : typeof hit.brands === 'string'
+              ? hit.brands
+              : '';
+          const candidateText = `${hit.product_name || ''} ${brandStr}`.toLowerCase();
+          const candidateTokens = new Set(tokenize(candidateText));
+          let matched = 0;
+          for (const t of tokens) {
+            if (candidateText.includes(t) || candidateTokens.has(t)) matched += 1;
+          }
+          if (tokens.length > 0 && matched === 0) continue;
+
+          const isIndianBarcode = typeof hit.code === 'string' && hit.code.startsWith('890');
+          const isIndiaTag = Array.isArray(hit.countries_tags) && hit.countries_tags.includes('en:india');
+          const exactRatio = tokens.length > 0 ? matched / tokens.length : 0.5;
+          const lengthPenalty = Math.min(20, Math.abs((hit.product_name || '').length - cleanedQuery.length) * 0.2);
+          const score =
+            exactRatio * 100 +
+            matched * 18 +
+            (isIndianBarcode ? 35 : 0) +
+            (isIndiaTag ? 22 : 0) -
+            lengthPenalty;
+
+          const hash = crypto.createHash('sha1').update(candidateUrl).digest('hex').slice(0, 14);
+          if (cleanPhotoVerdictCache.get(`prod:${hash}`) === false) continue;
+
+          seen.add(candidateUrl);
+          scored.push({
+            url: candidateUrl,
+            name: (hit.product_name || cleanedQuery).trim(),
+            score,
+            hash,
+          });
+        }
+        return scored.sort((a, b) => b.score - a.score);
+      };
+
+      let candidates = buildScored(hits, queryTokens);
+
+      // If strict multi-word query returned nothing, try core 2 words
+      if (candidates.length === 0 && queryTokens.length >= 3) {
+        const reduced = queryTokens.slice(-2).join(' ');
+        hits = await queryOpenFoodFacts(reduced);
+        candidates = buildScored(hits, queryTokens.slice(-2));
+      }
+
+      const productsDir = await ensureWritableAssetSubdir('products');
+      const ai = getGeminiClient();
+
+      // Helper to inspect a candidate list in fast parallel batches of 3 (1 Vision call per batch)
+      const tryCandidateList = async (
+        list: Array<{ url: string; name: string; hash: string }>,
+        source: 'openfoodfacts' | 'wikipedia'
+      ) => {
+        if (list.length === 0) return null;
+        const startIdx = skip % list.length;
+        const ordered: Array<{ candidate: (typeof list)[number]; originalIndex: number }> = [];
+        const maxInspect = Math.min(6, list.length);
+        for (let offset = 0; offset < maxInspect; offset++) {
+          const idx = (startIdx + offset) % list.length;
+          ordered.push({ candidate: list[idx], originalIndex: idx });
+        }
+
+        // Instant hit if a candidate is already cached locally and verified clean
+        for (const entry of ordered) {
+          if (cleanPhotoVerdictCache.get(`prod:${entry.candidate.hash}`) !== true) continue;
+          for (const ext of ['jpg', 'png', 'webp']) {
+            const cachedPath = path.resolve(productsDir, `auto_${entry.candidate.hash}.${ext}`);
+            if (cachedPath.startsWith(productsDir + path.sep) && fs.existsSync(cachedPath)) {
+              return {
+                url: `/assets/products/auto_${entry.candidate.hash}.${ext}`,
+                source,
+                matchedName: entry.candidate.name,
+                totalMatches: list.length,
+                currentIndex: entry.originalIndex,
+              };
+            }
+          }
+        }
+
+        // Otherwise download & verify in parallel batches of 3
+        for (let b = 0; b < ordered.length; b += 3) {
+          const batch = ordered.slice(b, b + 3);
+          const downloads = await Promise.all(
+            batch.map(async (entry) => {
+              // Reuse already-downloaded file bytes if present on disk
+              for (const ext of ['jpg', 'png', 'webp'] as const) {
+                const cachedPath = path.resolve(productsDir, `auto_${entry.candidate.hash}.${ext}`);
+                if (cachedPath.startsWith(productsDir + path.sep) && fs.existsSync(cachedPath)) {
+                  const buf = await fs.promises.readFile(cachedPath).catch(() => null);
+                  if (buf) return { buffer: buf, ext, alreadyOnDisk: true };
+                }
+              }
+              const fresh = await downloadImageCandidate(entry.candidate.url, 600, 3800);
+              return fresh ? { ...fresh, alreadyOnDisk: false } : null;
+            })
+          );
+
+          const valid: Array<{
+            entry: (typeof batch)[number];
+            buffer: Buffer;
+            ext: 'jpg' | 'png' | 'webp';
+            alreadyOnDisk: boolean;
+          }> = [];
+          for (let j = 0; j < batch.length; j++) {
+            const d = downloads[j];
+            if (d) valid.push({ entry: batch[j], ...d });
+          }
+          if (valid.length === 0) continue;
+
+          const { bestIndex, rejectedIndices } = await selectBestCleanPhotoIndex(
+            ai,
+            valid.map((v) => ({ buffer: v.buffer, ext: v.ext })),
+            'product'
+          );
+          for (const rIdx of rejectedIndices) {
+            setBoundedCache(cleanPhotoVerdictCache, `prod:${valid[rIdx].entry.candidate.hash}`, false, 600);
+          }
+
+          if (bestIndex >= 0 && valid[bestIndex]) {
+            const winner = valid[bestIndex];
+            setBoundedCache(cleanPhotoVerdictCache, `prod:${winner.entry.candidate.hash}`, true, 600);
+            const safeFilename = `auto_${winner.entry.candidate.hash}.${winner.ext}`;
+            const destPath = path.resolve(productsDir, safeFilename);
+            if (!destPath.startsWith(productsDir + path.sep)) continue;
+            if (!winner.alreadyOnDisk) {
+              await fs.promises.writeFile(destPath, winner.buffer);
+            }
+            return {
+              url: `/assets/products/${safeFilename}`,
+              source,
+              matchedName: winner.entry.candidate.name,
+              totalMatches: list.length,
+              currentIndex: winner.entry.originalIndex,
+            };
+          }
+        }
+        return null;
+      };
+
+      const offWinner = await tryCandidateList(candidates, 'openfoodfacts');
+      if (offWinner) {
+        setBoundedCache(productImageSearchCache, resultCacheKey, offWinner, 400);
+        res.json(offWinner);
+        return;
+      }
+
+      // Wikipedia candidates were already fetched in parallel! Filter rejected hashes & run fast batch check
+      const wikiPrepared = wikiRawCandidates
+        .map((c) => ({
+          ...c,
+          hash: crypto.createHash('sha1').update(c.url).digest('hex').slice(0, 14),
+        }))
+        .filter((c) => cleanPhotoVerdictCache.get(`prod:${c.hash}`) !== false);
+
+      const wikiWinner = await tryCandidateList(wikiPrepared, 'wikipedia');
+      if (wikiWinner) {
+        setBoundedCache(productImageSearchCache, resultCacheKey, wikiWinner, 400);
+        res.json(wikiWinner);
+        return;
+      }
+
+      res.json({ url: null, source: 'none', totalMatches: 0, currentIndex: 0 });
+    } catch (err) {
+      console.error('Find product image error:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: 'Could not fetch a product photo right now.' });
+    }
+  });
+
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
@@ -1333,13 +2774,14 @@ async function startServer() {
       }> = [];
 
       for (const item of liveDocs) {
+        seen.add(item.shopId);
         if (
           item.data.approved === false ||
-          item.data.verificationStatus === 'rejected'
+          item.data.verificationStatus === 'rejected' ||
+          item.data.removedFromWebsite === true
         ) {
           continue;
         }
-        seen.add(item.shopId);
         const builtin = REGISTERED_SHOPS_META.find(
           (m) => m.shopId === item.shopId
         );

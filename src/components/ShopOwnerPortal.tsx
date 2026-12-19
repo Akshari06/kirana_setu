@@ -5,6 +5,7 @@ import {
   BarChart3,
   Bell,
   ClipboardList,
+  EyeOff,
   Flame,
   LayoutDashboard,
   Lock,
@@ -13,6 +14,7 @@ import {
   Package,
   Phone,
   QrCode,
+  RotateCcw,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
@@ -64,6 +66,8 @@ import {
   updateShopMerchantUpiConfig,
   updateShopOrderStatus,
   updateShopTimingsAndStatus,
+  updateShopWebsiteVisibility,
+  upsertCustomCategory,
   upsertShopCostPrice,
   upsertShopInventoryItem,
 } from '../services/kiranaDb';
@@ -95,6 +99,7 @@ interface ShopOwnerPortalProps {
   shopInventory: Record<string, ShopInventoryRecord>;
   shopCosts: Record<string, ShopProductCostRecord>;
   shopOrders: KiranaOrder[];
+  customCategories?: import('../types').CustomCategoryRecord[];
   onNotify: (msg: string) => void;
 }
 
@@ -114,6 +119,7 @@ export const ShopOwnerPortal: React.FC<ShopOwnerPortalProps> = ({
   shopInventory,
   shopCosts,
   shopOrders,
+  customCategories = [],
   onNotify,
 }) => {
   const [activeSection, setActiveSection] =
@@ -137,6 +143,8 @@ export const ShopOwnerPortal: React.FC<ShopOwnerPortalProps> = ({
   const [savingRadius, setSavingRadius] = useState(false);
   const [savingMerchantUpi, setSavingMerchantUpi] = useState(false);
   const [savingShopTimings, setSavingShopTimings] = useState(false);
+  const [savingWebsiteVisibility, setSavingWebsiteVisibility] = useState(false);
+  const [confirmRemoveShopModal, setConfirmRemoveShopModal] = useState(false);
   const [liveNow, setLiveNow] = useState<Date>(() => new Date());
 
   useEffect(() => {
@@ -466,6 +474,12 @@ export const ShopOwnerPortal: React.FC<ShopOwnerPortalProps> = ({
     costPrice: number | null;
     expiryDate?: string;
     image: string;
+    categoryMeta?: {
+      nameKn: string;
+      nameHi: string;
+      image: string;
+      isNewCategory: boolean;
+    };
   }) => {
     if (!ownedShopId) return;
     setPortalError(null);
@@ -513,7 +527,21 @@ export const ShopOwnerPortal: React.FC<ShopOwnerPortalProps> = ({
         await upsertShopCostPrice(ownedShopId, productId, payload.costPrice);
       }
 
-      onNotify(`Added "${payload.nameEn}" to ${ownedStore?.nameEn}`);
+      if (payload.categoryMeta?.isNewCategory && payload.categoryMeta.image) {
+        await upsertCustomCategory({
+          shopId: ownedShopId,
+          nameEn: String(payload.category),
+          nameKn: payload.categoryMeta.nameKn,
+          nameHi: payload.categoryMeta.nameHi,
+          image: payload.categoryMeta.image,
+        });
+      }
+
+      onNotify(
+        payload.categoryMeta?.isNewCategory
+          ? `Added "${payload.nameEn}" & new category "${payload.category}" to ${ownedStore?.nameEn}`
+          : `Added "${payload.nameEn}" to ${ownedStore?.nameEn}`
+      );
     } catch (err) {
       setPortalError(
         formatFirestoreErrorForUi(err, 'Could not add product.')
@@ -713,6 +741,33 @@ export const ShopOwnerPortal: React.FC<ShopOwnerPortalProps> = ({
       throw new Error(msg);
     } finally {
       setSavingShopTimings(false);
+    }
+  };
+
+  const handleToggleShopWebsiteVisibility = async (remove: boolean) => {
+    if (!ownedShopId || !ownedStore) {
+      throw new Error('Select and register your shop first.');
+    }
+    setSavingWebsiteVisibility(true);
+    setPortalError(null);
+    try {
+      await updateShopWebsiteVisibility(ownedShopId, remove);
+      onNotify(
+        remove
+          ? `${ownedStore.nameEn} has been removed from the customer website. Your inventory and orders remain safe.`
+          : `${ownedStore.nameEn} is now restored and visible on the customer website.`
+      );
+    } catch (err) {
+      const msg = formatFirestoreErrorForUi(
+        err,
+        remove
+          ? 'Could not remove shop from website.'
+          : 'Could not restore shop to website.'
+      );
+      setPortalError(msg);
+      throw new Error(msg);
+    } finally {
+      setSavingWebsiteVisibility(false);
     }
   };
 
@@ -1178,7 +1233,35 @@ export const ShopOwnerPortal: React.FC<ShopOwnerPortalProps> = ({
                     </span>
                   </p>
                 )}
+                {ownedShopDoc?.removedFromWebsite && (
+                  <p className="mt-1.5 rounded-lg border border-[#F0CFC2] bg-[#FDF0EB] px-2 py-1 text-[10px] font-bold text-[#9E3C1D]">
+                    Removed from website (hidden)
+                  </p>
+                )}
               </div>
+              {ownedShopDoc?.removedFromWebsite ? (
+                <button
+                  type="button"
+                  disabled={savingWebsiteVisibility}
+                  onClick={() => void handleToggleShopWebsiteVisibility(false)}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-[#236B48] px-3 py-2 text-[11px] font-semibold text-white transition-colors hover:bg-[#1B5539] disabled:opacity-60 cursor-pointer"
+                >
+                  <RotateCcw className="h-3.5 w-3.5 shrink-0" />
+                  <span>
+                    {savingWebsiteVisibility ? 'Restoring...' : 'Restore Shop to Website'}
+                  </span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={savingWebsiteVisibility}
+                  onClick={() => setConfirmRemoveShopModal(true)}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-[#E8BEB0] bg-[#FDF0EB] px-3 py-2 text-[11px] font-semibold text-[#9E3C1D] transition-colors hover:bg-[#F9E2D8] disabled:opacity-60 cursor-pointer"
+                >
+                  <EyeOff className="h-3.5 w-3.5 shrink-0" />
+                  <span>Remove Shop from Website</span>
+                </button>
+              )}
               <div className="flex items-center gap-1.5 rounded-xl border border-[#DCEAE1] bg-[#FCFBF7] px-3 py-2 text-[11px] text-[#236B48]">
                 <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
                 <span className="font-medium">Single-Shop Isolated Access</span>
@@ -1244,16 +1327,22 @@ export const ShopOwnerPortal: React.FC<ShopOwnerPortalProps> = ({
                   savingShopTimings={savingShopTimings}
                   onSaveShopTimingsAndStatus={handleSaveShopTimingsAndStatus}
                   awaitingUpiCount={awaitingUpiCount}
+                  removedFromWebsite={Boolean(ownedShopDoc?.removedFromWebsite)}
+                  savingWebsiteVisibility={savingWebsiteVisibility}
+                  onRequestRemoveShop={() => setConfirmRemoveShopModal(true)}
+                  onRestoreShop={() => handleToggleShopWebsiteVisibility(false)}
                 />
               )}
 
               {activeSection === 'inventory' && (
                 <OwnerInventoryTab
+                  lang={lang}
                   ownedShopId={ownedShopId}
                   ownedStore={ownedStore}
                   shopCatalog={shopCatalog}
                   shopInventory={shopInventory}
                   shopCosts={shopCosts}
+                  customCategories={customCategories}
                   stockAlerts={stockAlerts}
                   onSaveInventoryRow={handleSaveInventoryRow}
                   onAddNewProduct={handleAddNewProduct}
@@ -1261,6 +1350,9 @@ export const ShopOwnerPortal: React.FC<ShopOwnerPortalProps> = ({
                   onReceiveStock={handleReceiveStock}
                   onDeleteProduct={handleDeleteProduct}
                   onRestoreDeletedProduct={handleRestoreDeletedProduct}
+                  removedFromWebsite={Boolean(ownedShopDoc?.removedFromWebsite)}
+                  savingWebsiteVisibility={savingWebsiteVisibility}
+                  onToggleShopWebsiteVisibility={handleToggleShopWebsiteVisibility}
                 />
               )}
 
@@ -1319,6 +1411,62 @@ export const ShopOwnerPortal: React.FC<ShopOwnerPortalProps> = ({
               )}
             </div>
           </main>
+        </div>
+      )}
+
+      {/* Confirm Remove Shop from Website Modal */}
+      {confirmRemoveShopModal && ownedStore && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#1F241F]/35 p-4 backdrop-blur-[1px]"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirm Remove Shop from Website"
+          onClick={() => !savingWebsiteVisibility && setConfirmRemoveShopModal(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm rounded-2xl border border-[#ECE7DC] bg-white p-5 space-y-4 shadow-xl"
+          >
+            <div className="flex items-start gap-3">
+              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#FDF0EB] text-[#B84A27]">
+                <EyeOff className="h-4 w-4" />
+              </span>
+              <div>
+                <h4 className="font-display text-base font-semibold text-[#1F241F]">
+                  Remove {ownedStore.nameEn} from Website?
+                </h4>
+                <p className="mt-1 text-xs leading-relaxed text-[#5F645E]">
+                  Customers will no longer see {ownedStore.nameEn} on the website or place new orders. Your product catalogue and order history will remain completely safe, and you can restore your shop anytime from this portal.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={savingWebsiteVisibility}
+                onClick={() => setConfirmRemoveShopModal(false)}
+                className="rounded-xl border border-[#E5DFD3] bg-[#F8F5EE] px-4 py-2 text-xs font-semibold text-[#4D524C] cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={savingWebsiteVisibility}
+                onClick={async () => {
+                  try {
+                    await handleToggleShopWebsiteVisibility(true);
+                    setConfirmRemoveShopModal(false);
+                  } catch {
+                    // Error surfaced by portalError banner
+                  }
+                }}
+                className="rounded-xl bg-[#B84A27] px-4 py-2 text-xs font-semibold text-white hover:bg-[#9B3B1D] disabled:opacity-60 cursor-pointer"
+              >
+                {savingWebsiteVisibility ? 'Removing...' : 'Yes, Remove from Website'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

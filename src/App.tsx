@@ -35,6 +35,7 @@ import {
   AppView,
   AuthSession,
   CartItem,
+  CustomCategoryRecord,
   CustomerProfile,
   KiranaOrder,
   Language,
@@ -58,6 +59,7 @@ import {
   getUserAccountDoc,
   LiveShopStatusUpdate,
   subscribeAllShopsInventory,
+  subscribeCustomCategories,
   subscribeCustomerAddresses,
   subscribeCustomerOrders,
   subscribeLiveShopStatusStream,
@@ -265,6 +267,7 @@ export default function App() {
   const [locationPromptDismissed, setLocationPromptDismissed] = useState(false);
 
   const [searchQuery, setSearchQuery] = useState('');
+  const [customCategories, setCustomCategories] = useState<CustomCategoryRecord[]>([]);
   const [selectedCategory, setSelectedCategory] = useState<
     'All' | ProductCategory
   >('All');
@@ -284,6 +287,13 @@ export default function App() {
   useEffect(() => {
     authSessionUidRef.current = authSession?.account.uid ?? null;
   }, [authSession]);
+
+  // Subscribe to dynamically created grocery categories (public read, synced live for owners and customers)
+  useEffect(() => {
+    if (suspendingAuthListeners) return;
+    const unsub = subscribeCustomCategories(setCustomCategories);
+    return () => unsub();
+  }, [suspendingAuthListeners]);
 
   // Verify Firestore connectivity & subscribe to Auth, shop ownerships, and live public inventories
   useEffect(() => {
@@ -924,6 +934,26 @@ export default function App() {
 
   const activeStore =
     storeMap[activeStoreId] ?? getStoreMeta(activeStoreId, shopOwnerships);
+
+  // If the shop a customer is viewing or has in cart gets removed from the website by its owner, switch cleanly
+  useEffect(() => {
+    if (mergedStores.length === 0) return;
+    if (authSession?.role === 'owner') return;
+    const fallbackStore = mergedStores[0];
+    if (!storeMap[activeStoreId]) {
+      setActiveStoreId(fallbackStore.id);
+      if (view === 'catalogue') {
+        setView('shops');
+      }
+    }
+    if (!storeMap[cartStoreId]) {
+      setCartStoreId(fallbackStore.id);
+      if (cart.length > 0) {
+        setCart([]);
+      }
+    }
+  }, [mergedStores, storeMap, activeStoreId, cartStoreId, cart.length, authSession?.role, view]);
+
   const [liveNowTick, setLiveNowTick] = useState<Date>(() => new Date());
   useEffect(() => {
     const timer = setInterval(() => setLiveNowTick(new Date()), 15000);
@@ -1445,7 +1475,8 @@ export default function App() {
   const handleAddItemsFromChitha = (
     targetStoreId: StoreId,
     items: { productId: string; quantity: number }[],
-    switchStoreAndReplace = false
+    switchStoreAndReplace = false,
+    options?: { navigateToCatalogue?: boolean; silent?: boolean }
   ) => {
     if (items.length === 0) return;
     const targetStoreMeta =
@@ -1457,16 +1488,20 @@ export default function App() {
         new Date()
       ).isOpen
     ) {
-      showToast(
-        lang === 'kn'
-          ? `${targetStoreMeta.nameKn} ಪ್ರಸ್ತುತ ಮುಚ್ಚಲಾಗಿದೆ — ಚೀಟಿ ವಸ್ತುಗಳನ್ನು ಸೇರಿಸಲು ಸಾಧ್ಯವಿಲ್ಲ`
-          : `${targetStoreMeta.nameEn} is currently closed. Items cannot be added while closed.`
-      );
+      if (!options?.silent) {
+        showToast(
+          lang === 'kn'
+            ? `${targetStoreMeta.nameKn} ಪ್ರಸ್ತುತ ಮುಚ್ಚಲಾಗಿದೆ — ಚೀಟಿ ವಸ್ತುಗಳನ್ನು ಸೇರಿಸಲು ಸಾಧ್ಯವಿಲ್ಲ`
+            : `${targetStoreMeta.nameEn} is currently closed. Items cannot be added while closed.`
+        );
+      }
       return;
     }
     setLastOrder(null);
     setActiveStoreId(targetStoreId);
-    setView('catalogue');
+    if (options?.navigateToCatalogue !== false) {
+      setView('catalogue');
+    }
 
     const shouldReplace =
       switchStoreAndReplace || (cart.length > 0 && cartStoreId !== targetStoreId);
@@ -1508,13 +1543,15 @@ export default function App() {
     });
 
     setDesiredUnavailableIds([]);
-    const store =
-      storeMap[targetStoreId] ?? getStoreMeta(targetStoreId, shopOwnerships);
-    showToast(
-      lang === 'kn'
-        ? `${store.nameKn} ಬುಟ್ಟಿಗೆ ${items.length} ವಸ್ತುಗಳನ್ನು ಸೇರಿಸಲಾಗಿದೆ`
-        : `Added ${items.length} item${items.length > 1 ? 's' : ''} to ${store.nameEn} cart`
-    );
+    if (!options?.silent) {
+      const store =
+        storeMap[targetStoreId] ?? getStoreMeta(targetStoreId, shopOwnerships);
+      showToast(
+        lang === 'kn'
+          ? `${store.nameKn} ಬುಟ್ಟಿಗೆ ${items.length} ವಸ್ತುಗಳನ್ನು ಸೇರಿಸಲಾಗಿದೆ`
+          : `Added ${items.length} item${items.length > 1 ? 's' : ''} to ${store.nameEn} cart`
+      );
+    }
   };
 
   // Switch entire basket to a nearby shop that can fulfil 100% of items & quantities
@@ -1788,6 +1825,7 @@ export default function App() {
           shopInventory={ownedShopInventory}
           shopCosts={ownedShopCosts}
           shopOrders={ownedShopOrders}
+          customCategories={customCategories}
           onNotify={showToast}
         />
 
@@ -2030,6 +2068,7 @@ export default function App() {
               onSearchChange={setSearchQuery}
               isShopClosed={!activeShopLiveStatus.isOpen}
               stores={mergedStores}
+              customCategories={customCategories}
               missingItemsCount={missingRequiredItems.length}
               onOpenMissingItemsFinder={handleOpenMissingItemsFinder}
             />
@@ -2075,6 +2114,7 @@ export default function App() {
         isShopClosed={!activeShopLiveStatus.isOpen}
         stores={mergedStores}
         shopOwnerships={shopOwnerships}
+        allShopsInventory={allShopsInventory}
       />
 
       {/* Single-Shop Floating Bottom Basket Bar & Slide-Over Drawer */}

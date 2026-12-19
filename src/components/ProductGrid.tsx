@@ -74,6 +74,7 @@ interface ProductGridProps {
   stores?: StoreInfo[];
   missingItemsCount?: number;
   onOpenMissingItemsFinder?: (preselectProductId?: string) => void;
+  customCategories?: import('../types').CustomCategoryRecord[];
 }
 
 export const ProductGrid: React.FC<ProductGridProps> = ({
@@ -110,6 +111,7 @@ export const ProductGrid: React.FC<ProductGridProps> = ({
   stores = STORES,
   missingItemsCount = 0,
   onOpenMissingItemsFinder,
+  customCategories = [],
 }) => {
   const isCartForThisStore = cartStoreId === activeStore.id;
   const productsSectionRef = useRef<HTMLDivElement>(null);
@@ -183,6 +185,16 @@ export const ProductGrid: React.FC<ProductGridProps> = ({
         }
       }
 
+      const customByLowerName = new Map<
+        string,
+        import('../types').CustomCategoryRecord
+      >();
+      for (const cc of customCategories) {
+        if (cc.nameEn) {
+          customByLowerName.set(cc.nameEn.toLowerCase(), cc);
+        }
+      }
+
       const activeCategories: Array<
         CategoryMeta & { count: number; resolvedImage?: string }
       > = [];
@@ -206,7 +218,7 @@ export const ProductGrid: React.FC<ProductGridProps> = ({
         }
       }
 
-      // Append any dynamically created/extracted categories not in CATEGORIES
+      // Append any dynamically created/extracted categories not in CATEGORIES (using auto-created category photos)
       for (const [catName, count] of countMap.entries()) {
         if (
           catName !== 'Needs Classification' &&
@@ -214,12 +226,14 @@ export const ProductGrid: React.FC<ProductGridProps> = ({
           !knownById.has(catName) &&
           count > 0
         ) {
+          const cc = customByLowerName.get(catName.toLowerCase());
           activeCategories.push({
             id: catName as ProductCategory,
-            labelEn: catName,
-            labelKn: catName,
+            labelEn: cc?.nameEn || catName,
+            labelKn: cc?.nameKn || catName,
+            image: cc?.image,
             count,
-            resolvedImage: firstImageMap.get(catName),
+            resolvedImage: cc?.image || firstImageMap.get(catName),
           });
         }
       }
@@ -261,7 +275,7 @@ export const ProductGrid: React.FC<ProductGridProps> = ({
           a.localeCompare(b)
         ),
       };
-    }, [allShopProducts, selectedCategory]);
+    }, [allShopProducts, selectedCategory, customCategories]);
 
   // Evaluate strict single-shop whole-basket recommendation whenever the user marks an unavailable item
   // OR when an existing cart item at this store is currently out of stock
