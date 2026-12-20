@@ -1,5 +1,5 @@
 import { computeDistanceKm, STORES } from '../data/stores';
-import { apiUrl } from '../utils/assetUrl';
+import { apiUrl, shouldSkipServerApi } from '../utils/assetUrl';
 import {
   Language,
   OsmDiscoveredShop,
@@ -397,40 +397,42 @@ async function fetchRawOverpassElements(
     radius: String(radiusMeters),
   });
   let proxyErrorMsg: string | null = null;
-  try {
-    const proxyRes = await fetch(apiUrl(`/api/osm/nearby-shops?${params.toString()}`), {
-      headers: { Accept: 'application/json' },
-      signal,
-    });
-    const proxyText = (await proxyRes.text()).trim();
-    const looksJson = proxyText.startsWith('{') || proxyText.startsWith('[');
-    if (proxyRes.ok && looksJson) {
-      const proxyData = JSON.parse(proxyText) as {
-        elements?: RawOverpassElement[];
-      };
-      if (Array.isArray(proxyData.elements)) {
-        return {
-          elements: proxyData.elements,
-          httpStatus: proxyRes.status,
-          source: 'proxy',
+  if (!shouldSkipServerApi()) {
+    try {
+      const proxyRes = await fetch(apiUrl(`/api/osm/nearby-shops?${params.toString()}`), {
+        headers: { Accept: 'application/json' },
+        signal,
+      });
+      const proxyText = (await proxyRes.text()).trim();
+      const looksJson = proxyText.startsWith('{') || proxyText.startsWith('[');
+      if (proxyRes.ok && looksJson) {
+        const proxyData = JSON.parse(proxyText) as {
+          elements?: RawOverpassElement[];
         };
-      }
-    } else if (looksJson) {
-      try {
-        const errBody = JSON.parse(proxyText) as { error?: unknown };
-        if (typeof errBody?.error === 'string' && errBody.error.trim()) {
-          proxyErrorMsg = errBody.error.trim();
+        if (Array.isArray(proxyData.elements)) {
+          return {
+            elements: proxyData.elements,
+            httpStatus: proxyRes.status,
+            source: 'proxy',
+          };
         }
-      } catch {
-        // Ignore malformed JSON
+      } else if (looksJson) {
+        try {
+          const errBody = JSON.parse(proxyText) as { error?: unknown };
+          if (typeof errBody?.error === 'string' && errBody.error.trim()) {
+            proxyErrorMsg = errBody.error.trim();
+          }
+        } catch {
+          // Ignore malformed JSON
+        }
+      }
+    } catch (err) {
+      if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        throw new DOMException('Aborted', 'AbortError');
       }
     }
-  } catch (err) {
-    if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
-      throw new DOMException('Aborted', 'AbortError');
-    }
-    // Fall through to browser-direct Overpass fallback below
   }
+  // Fall through to browser-direct Overpass fallback below
 
   // 2. Fallback: Browser-direct CORS-simple POST to public Overpass mirrors
   const ql = buildOverpassBboxQuery(lat, lng, radiusMeters);

@@ -7,7 +7,7 @@ import { resolveStrictSameProducts } from './productSearch';
  * to reuse its real studio product photo. Returns null if no strict match exists.
  */
 export function findMatchingLibraryImage(nameOrQuery: string): string | null {
-  const clean = nameOrQuery.trim();
+  const clean = nameOrQuery.replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim();
   if (clean.length < 3) return null;
   const matches = resolveStrictSameProducts(PRODUCTS, clean);
   const withImage = matches.find(

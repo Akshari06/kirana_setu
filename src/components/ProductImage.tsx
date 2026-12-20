@@ -1,10 +1,18 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Package } from 'lucide-react';
 import {
+  isMissingOnStaticPagesAsset,
   isServerGeneratedProductAsset,
+  isStaticPagesHost,
   resolveAssetUrl,
 } from '../utils/assetUrl';
-import { recoverMissingProductImage } from '../utils/clientCatalogFallback';
+import {
+  getCachedRecoveredProductImage,
+  recoverMissingProductImage,
+} from '../utils/clientCatalogFallback';
+import { findMatchingLibraryImage } from '../utils/productImageAuto';
+
+const DEFAULT_BUNDLED_CATEGORY_FALLBACK = '/assets/categories/cat_12_pulses_grains.jpg';
 
 interface ProductImageProps {
   src?: string | null;
@@ -15,11 +23,37 @@ interface ProductImageProps {
   fallbackSrc?: string | null;
 }
 
+function getSafeBundledFallback(alt: string, fallbackSrc?: string | null): string {
+  const libraryMatch = findMatchingLibraryImage(alt);
+  if (libraryMatch) return resolveAssetUrl(libraryMatch);
+  if (fallbackSrc && fallbackSrc.trim()) return resolveAssetUrl(fallbackSrc);
+  return resolveAssetUrl(DEFAULT_BUNDLED_CATEGORY_FALLBACK);
+}
+
+function resolveInitialSrc(
+  src: string | null | undefined,
+  alt: string,
+  fallbackSrc: string | null | undefined
+): { url: string; skippedMissingStatic: boolean } {
+  if (src && isStaticPagesHost() && isMissingOnStaticPagesAsset(src)) {
+    const cachedRecovered = getCachedRecoveredProductImage(alt);
+    if (cachedRecovered) {
+      return { url: cachedRecovered, skippedMissingStatic: true };
+    }
+    return {
+      url: getSafeBundledFallback(alt, fallbackSrc),
+      skippedMissingStatic: true,
+    };
+  }
+  return { url: resolveAssetUrl(src), skippedMissingStatic: false };
+}
+
 /**
  * Clean, consistent studio product image renderer:
  * - Resolves `/assets/...` paths safely for both localhost/Cloud Run and GitHub Pages subpaths.
- * - Automatically recovers missing server-generated `/assets/products/auto_*` files on static hosts.
- * - Always uses `object-contain` centered inside pure white containers (never stretches or crops).
+ * - Never renders known-missing server-generated `auto_*_nobg.webp` paths on GitHub Pages.
+ * - Preserves automatic online recovery for missing server-generated images with strict loop guards.
+ * - Always falls back to an existing bundled product or category image before showing a placeholder.
  */
 export const ProductImage: React.FC<ProductImageProps> = ({
   src,
@@ -29,47 +63,88 @@ export const ProductImage: React.FC<ProductImageProps> = ({
   showPlaceholderLabel = false,
   fallbackSrc = null,
 }) => {
-  const [activeSrc, setActiveSrc] = useState<string>(() => resolveAssetUrl(src));
-  const [recoveryAttempted, setRecoveryAttempted] = useState(false);
-  const [fallbackAttempted, setFallbackAttempted] = useState(false);
+  const initial = resolveInitialSrc(src, alt, fallbackSrc);
+  const [activeSrc, setActiveSrc] = useState<string>(initial.url);
   const [failed, setFailed] = useState(false);
 
+  const attemptedUrlsRef = useRef<Set<string>>(new Set());
+  const recoveryAttemptedRef = useRef<boolean>(false);
+  const mountedRef = useRef<boolean>(true);
+
   useEffect(() => {
-    setActiveSrc(resolveAssetUrl(src));
-    setRecoveryAttempted(false);
-    setFallbackAttempted(false);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const next = resolveInitialSrc(src, alt, fallbackSrc);
+    attemptedUrlsRef.current = new Set();
+    recoveryAttemptedRef.current = false;
+    setActiveSrc(next.url);
     setFailed(false);
-  }, [src, fallbackSrc]);
 
-  const handleError = () => {
-    if (!recoveryAttempted && isServerGeneratedProductAsset(src) && alt.trim().length >= 2) {
-      setRecoveryAttempted(true);
+    // On GitHub Pages, if a known-missing generated image was bypassed above,
+    // attempt a single background recovery to restore a real product photo.
+    if (
+      next.skippedMissingStatic &&
+      !getCachedRecoveredProductImage(alt) &&
+      alt.trim().length >= 2
+    ) {
+      recoveryAttemptedRef.current = true;
       void recoverMissingProductImage(alt).then((recoveredUrl) => {
-        if (recoveredUrl) {
-          setActiveSrc(recoveredUrl);
-          setFailed(false);
-        } else if (fallbackSrc && !fallbackAttempted) {
-          setFallbackAttempted(true);
-          setActiveSrc(resolveAssetUrl(fallbackSrc));
-          setFailed(false);
-        } else {
-          setFailed(true);
-        }
+        if (!mountedRef.current || !recoveredUrl) return;
+        if (attemptedUrlsRef.current.has(recoveredUrl)) return;
+        setActiveSrc(recoveredUrl);
+        setFailed(false);
       });
-      return;
     }
+  }, [src, alt, fallbackSrc]);
 
-    if (!fallbackAttempted && fallbackSrc) {
-      const resolvedFallback = resolveAssetUrl(fallbackSrc);
-      if (resolvedFallback && resolvedFallback !== activeSrc) {
-        setFallbackAttempted(true);
-        setActiveSrc(resolvedFallback);
+  const tryNextFallback = (failedUrl: string) => {
+    attemptedUrlsRef.current.add(failedUrl);
+
+    const candidates = [
+      findMatchingLibraryImage(alt) ? resolveAssetUrl(findMatchingLibraryImage(alt)) : '',
+      fallbackSrc ? resolveAssetUrl(fallbackSrc) : '',
+      resolveAssetUrl(DEFAULT_BUNDLED_CATEGORY_FALLBACK),
+    ].filter(Boolean);
+
+    for (const candidate of candidates) {
+      if (!attemptedUrlsRef.current.has(candidate) && candidate !== failedUrl) {
+        setActiveSrc(candidate);
         setFailed(false);
         return;
       }
     }
 
     setFailed(true);
+  };
+
+  const handleError = () => {
+    const current = activeSrc;
+    if (current) attemptedUrlsRef.current.add(current);
+
+    if (
+      !recoveryAttemptedRef.current &&
+      isServerGeneratedProductAsset(src) &&
+      alt.trim().length >= 2
+    ) {
+      recoveryAttemptedRef.current = true;
+      void recoverMissingProductImage(alt).then((recoveredUrl) => {
+        if (!mountedRef.current) return;
+        if (recoveredUrl && !attemptedUrlsRef.current.has(recoveredUrl)) {
+          setActiveSrc(recoveredUrl);
+          setFailed(false);
+        } else {
+          tryNextFallback(current);
+        }
+      });
+      return;
+    }
+
+    tryNextFallback(current);
   };
 
   if (!activeSrc || !activeSrc.trim() || failed) {

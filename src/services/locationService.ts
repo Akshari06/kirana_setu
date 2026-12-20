@@ -1,5 +1,5 @@
 import { AddressFormFields, Language, UserLocation } from '../types';
-import { apiUrl } from '../utils/assetUrl';
+import { apiUrl, shouldSkipServerApi } from '../utils/assetUrl';
 
 export type GeolocationErrorCode =
   | 'permission-denied'
@@ -307,19 +307,21 @@ export async function reverseGeocodeNominatim(
   });
 
   let raw: NominatimResponseRaw | null = null;
-  try {
-    const res = await fetch(apiUrl(`/api/geocode/reverse?${params.toString()}`), {
-      headers: { Accept: 'application/json' },
-      signal,
-    });
-    if (res.ok) {
-      raw = await safeReadJson<NominatimResponseRaw>(res);
+  if (!shouldSkipServerApi()) {
+    try {
+      const res = await fetch(apiUrl(`/api/geocode/reverse?${params.toString()}`), {
+        headers: { Accept: 'application/json' },
+        signal,
+      });
+      if (res.ok) {
+        raw = await safeReadJson<NominatimResponseRaw>(res);
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw err;
+      }
+      // Fall through to direct Nominatim fallback below
     }
-  } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') {
-      throw err;
-    }
-    // Fall through to direct Nominatim fallback below
   }
 
   if (!raw) {

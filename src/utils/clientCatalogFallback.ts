@@ -546,26 +546,47 @@ export async function autoTranslateAndCategorizeClient(
 }
 
 const recoveryInFlight = new Map<string, Promise<string | null>>();
+const recoveryFailedKeys = new Set<string>();
 const RECOVERY_STORAGE_KEY = 'kirana_recovered_img_v1:';
+
+function normalizeRecoveryKey(productName: string): string {
+  return productName
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80);
+}
+
+/**
+ * Synchronously returns a previously recovered HTTPS product image URL if cached.
+ */
+export function getCachedRecoveredProductImage(productName: string): string | null {
+  const clean = normalizeRecoveryKey(productName);
+  if (clean.length < 2) return null;
+  const key = clean.toLowerCase();
+  try {
+    const cached = localStorage.getItem(RECOVERY_STORAGE_KEY + key);
+    if (cached && cached.startsWith('https://')) return cached;
+  } catch {
+    // Ignore storage errors
+  }
+  return null;
+}
 
 /**
  * Automatically recovers a broken server-generated `/assets/products/auto_*` image URL
  * when viewing the app from a static host (like GitHub Pages) by fetching a real HTTPS photo.
+ * Uses an in-memory negative cache so missing items never trigger repeated network loops.
  */
 export function recoverMissingProductImage(productName: string): Promise<string | null> {
-  const clean = productName
-    .replace(/\([^)]*\)/g, ' ')
-    .trim()
-    .slice(0, 80);
+  const clean = normalizeRecoveryKey(productName);
   if (clean.length < 2) return Promise.resolve(null);
   const key = clean.toLowerCase();
 
-  try {
-    const cached = localStorage.getItem(RECOVERY_STORAGE_KEY + key);
-    if (cached && cached.startsWith('https://')) return Promise.resolve(cached);
-  } catch {
-    // Ignore storage quota errors
-  }
+  const cached = getCachedRecoveredProductImage(clean);
+  if (cached) return Promise.resolve(cached);
+
+  if (recoveryFailedKeys.has(key)) return Promise.resolve(null);
 
   const existing = recoveryInFlight.get(key);
   if (existing) return existing;
@@ -580,6 +601,11 @@ export function recoverMissingProductImage(productName: string): Promise<string 
         }
         return res.url;
       }
+      recoveryFailedKeys.add(key);
+      return null;
+    })
+    .catch(() => {
+      recoveryFailedKeys.add(key);
       return null;
     })
     .finally(() => {
