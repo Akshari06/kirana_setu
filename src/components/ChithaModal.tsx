@@ -1,5 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { apiUrl } from '../utils/assetUrl';
+import {
+  apiUrl,
+  isStaticApiResponseUnavailable,
+  markServerApiUnavailable,
+  shouldSkipServerApi,
+} from '../utils/assetUrl';
 import {
   AlertCircle,
   Camera,
@@ -42,6 +47,7 @@ import {
   parseRequestedQuantityToBaseQty,
 } from '../utils/unitMath';
 import { useVoiceRecognition } from '../hooks/useVoiceRecognition';
+import { runClientChithaOcr } from '../utils/clientChithaOcr';
 import {
   Language,
   ShopInventoryRecord,
@@ -109,8 +115,14 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
   const [imageMimeType, setImageMimeType] = useState<string>('image/jpeg');
   const [imageLabel, setImageLabel] = useState<string | null>(null);
   const [isScanningImage, setIsScanningImage] = useState(false);
+  const [ocrProgress, setOcrProgress] = useState<{
+    percent: number;
+    stage: string;
+  } | null>(null);
   const [ocrError, setOcrError] = useState<string | null>(null);
   const [autoAddedProductIds, setAutoAddedProductIds] = useState<string[]>([]);
+  const reviewedItemsRef = useRef<ReviewedListItem[]>(reviewedItems);
+  reviewedItemsRef.current = reviewedItems;
   const [autoAddSummary, setAutoAddSummary] = useState<{
     addedCount: number;
     unavailableCount: number;
@@ -247,90 +259,50 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
 
   if (!isOpen) return null;
 
-  // Run OCR against server-side /api/ocr-chitha (Gemini Vision with automatic fallback & weight extraction)
-  const runImageOcr = async (
-    dataUrl: string,
-    mimeType: string,
-    label: string
-  ) => {
-    setImagePreviewUrl(dataUrl);
-    setImageMimeType(mimeType);
-    setImageLabel(label);
-    setOcrError(null);
-    setIsScanningImage(true);
+  type ExtractedOcrItem = {
+    rawText: string;
+    itemName: string;
+    quantityValue?: number;
+    quantityUnit?: string;
+    quantity?: number;
+  };
 
-    try {
-      const catalogHints = catalog.map((p) => `${p.nameEn} (${p.nameKn})`);
-      const res = await fetch(apiUrl('/api/ocr-chitha'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          imageBase64: dataUrl,
-          mimeType,
-          catalogHints,
-        }),
-      });
-      const rawText = (await res.text()).trim();
-      let payload: {
-        items?: Array<{
-          rawText: string;
-          itemName: string;
-          quantityValue?: number;
-          quantityUnit?: string;
-          quantity?: number;
-        }>;
-        error?: string;
-      } | null = null;
-
-      if (rawText.startsWith('{')) {
-        try {
-          payload = JSON.parse(rawText);
-        } catch {
-          payload = null;
-        }
-      }
-
-      if (!res.ok || !payload) {
-        setOcrError(
-          payload?.error ||
-            'Could not read grocery list image right now. Please try again.'
-        );
-        return;
-      }
-
-      const extracted = payload.items ?? [];
-      if (extracted.length === 0) {
-        setOcrError(
-          lang === 'kn'
-            ? 'ಚಿತ್ರದಲ್ಲಿ ಯಾವುದೇ ದಿನಸಿ ಪಟ್ಟಿ ಕಂಡುಬಂದಿಲ್ಲ. ದಯವಿಟ್ಟು ಸ್ಪಷ್ಟವಾದ ಫೋಟೋ ತೆಗೆಯಿರಿ.'
-            : 'No readable grocery items were found in this image. Please try a clearer photo.'
-        );
-        return;
-      }
-
-      const textLines = extracted.map((i) => {
-        const val = i.quantityValue ?? i.quantity ?? 1;
-        const unit = (i.quantityUnit || '').trim();
-        if (unit) return `${i.itemName} – ${val} ${unit}`;
-        return val > 1 ? `${i.itemName} – ${val}` : i.itemName;
-      });
-      setChithaText((prev) =>
-        prev.trim()
-          ? `${prev.trim()}\n${textLines.join('\n')}`
-          : textLines.join('\n')
+  const applyExtractedOcrItems = (extracted: ExtractedOcrItem[]) => {
+    if (extracted.length === 0) {
+      setOcrError(
+        lang === 'kn'
+          ? 'ಚಿತ್ರದಲ್ಲಿ ಯಾವುದೇ ದಿನಸಿ ಪಟ್ಟಿ ಕಂಡುಬಂದಿಲ್ಲ. ದಯವಿಟ್ಟು ಸ್ಪಷ್ಟವಾದ ಫೋಟೋ ತೆಗೆಯಿರಿ ಅಥವಾ ಧ್ವನಿ/ಟೈಪಿಂಗ್ ಬಳಸಿ.'
+          : 'No readable grocery items were found in this image. Please try a clearer, cropped photo, Voice Typing, or type the items below.'
       );
-      const entries: ChithaInputEntry[] = extracted.map((i) => ({
-        rawLine: i.itemName || i.rawText,
-        quantityValue: i.quantityValue ?? i.quantity ?? 1,
-        quantityUnit: i.quantityUnit ?? '',
-      }));
+      return;
+    }
 
-      const newlyParsed = buildReviewedItemsFromLines(
-        entries,
-        catalog,
-        getUnitConfig
-      );
-      const mergedNext = [...reviewedItems];
+    const textLines = extracted.map((i) => {
+      const val = i.quantityValue ?? i.quantity ?? 1;
+      const unit = (i.quantityUnit || '').trim();
+      if (unit) return `${i.itemName} – ${val} ${unit}`;
+      return val > 1 ? `${i.itemName} – ${val}` : i.itemName;
+    });
+    setChithaText((prev) =>
+      prev.trim()
+        ? `${prev.trim()}\n${textLines.join('\n')}`
+        : textLines.join('\n')
+    );
+    const entries: ChithaInputEntry[] = extracted.map((i) => ({
+      rawLine: i.itemName || i.rawText,
+      quantityValue: i.quantityValue ?? i.quantity ?? 1,
+      quantityUnit: i.quantityUnit ?? '',
+    }));
+
+    const newlyParsed = buildReviewedItemsFromLines(
+      entries,
+      catalog,
+      getUnitConfig
+    );
+    const currentSnapshot = reviewedItemsRef.current;
+
+    setReviewedItems((prev) => {
+      const mergedNext = [...prev];
       for (const item of newlyParsed) {
         if (item.product) {
           const existingIdx = mergedNext.findIndex(
@@ -346,66 +318,151 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
         }
         mergedNext.push(item);
       }
-      setReviewedItems(mergedNext);
+      return mergedNext;
+    });
 
-      // Step 1: Automatically add all available, priced items directly to the cart
-      const readyToAutoAdd = newlyParsed.filter((item) => {
-        if (!item.product) return false;
-        if (item.product.priceUnavailable || item.product.price <= 0) return false;
-        if (!stockMatrix[item.product.id]?.[activeStore.id]) return false;
-        return getStockQty(item.product.id, activeStore.id) >= item.quantity;
+    // Step 1: Automatically add all available, priced items directly to the cart
+    const readyToAutoAdd = newlyParsed.filter((item) => {
+      if (!item.product) return false;
+      if (item.product.priceUnavailable || item.product.price <= 0) return false;
+      if (!stockMatrix[item.product.id]?.[activeStore.id]) return false;
+      return getStockQty(item.product.id, activeStore.id) >= item.quantity;
+    });
+    const unavailableNow = newlyParsed.filter((item) => {
+      if (!item.product) return false;
+      if (item.product.priceUnavailable || item.product.price <= 0) return true;
+      if (!stockMatrix[item.product.id]?.[activeStore.id]) return true;
+      return getStockQty(item.product.id, activeStore.id) < item.quantity;
+    });
+    const unmatchedNow = newlyParsed.filter((item) => !item.product);
+
+    const hasExistingUnresolved = currentSnapshot.some((item) => {
+      if (!item.product) return true;
+      if (item.product.priceUnavailable || item.product.price <= 0) return true;
+      if (!stockMatrix[item.product.id]?.[activeStore.id]) return true;
+      return getStockQty(item.product.id, activeStore.id) < item.quantity;
+    });
+
+    const allItemsResolved =
+      unavailableNow.length === 0 &&
+      unmatchedNow.length === 0 &&
+      !hasExistingUnresolved;
+
+    if (!isShopClosed && readyToAutoAdd.length > 0) {
+      const autoAddPayload = readyToAutoAdd.map((item) => ({
+        productId: item.product!.id,
+        quantity: item.quantity,
+      }));
+      onAddItemsToStore(activeStore.id, autoAddPayload, false, {
+        navigateToCatalogue: allItemsResolved,
       });
-      const unavailableNow = newlyParsed.filter((item) => {
-        if (!item.product) return false;
-        if (item.product.priceUnavailable || item.product.price <= 0) return true;
-        if (!stockMatrix[item.product.id]?.[activeStore.id]) return true;
-        return getStockQty(item.product.id, activeStore.id) < item.quantity;
+      setAutoAddedProductIds((prev) =>
+        Array.from(new Set([...prev, ...autoAddPayload.map((a) => a.productId)]))
+      );
+      if (allItemsResolved) {
+        onClose();
+        return;
+      }
+    }
+
+    setAutoAddSummary({
+      addedCount: isShopClosed ? 0 : readyToAutoAdd.length,
+      unavailableCount: unavailableNow.length,
+      unmatchedCount: unmatchedNow.length,
+      shopName: lang === 'kn' ? activeStore.nameKn : activeStore.nameEn,
+    });
+  };
+
+  // Run OCR via /api/ocr-chitha when a backend is available (e.g. AI Studio preview),
+  // and automatically use in-browser Tesseract.js OCR on GitHub Pages / static hosts.
+  const runImageOcr = async (
+    dataUrl: string,
+    mimeType: string,
+    label: string
+  ) => {
+    setImagePreviewUrl(dataUrl);
+    setImageMimeType(mimeType);
+    setImageLabel(label);
+    setOcrError(null);
+    setOcrProgress(null);
+    setIsScanningImage(true);
+
+    const runBrowserOcrFallback = async () => {
+      const result = await runClientChithaOcr({
+        dataUrl,
+        speechLang,
+        catalog,
+        onProgress: (percent, stage) => setOcrProgress({ percent, stage }),
       });
-      const unmatchedNow = newlyParsed.filter((item) => !item.product);
+      applyExtractedOcrItems(result.items);
+    };
 
-      const hasExistingUnresolved = reviewedItems.some((item) => {
-        if (!item.product) return true;
-        if (item.product.priceUnavailable || item.product.price <= 0) return true;
-        if (!stockMatrix[item.product.id]?.[activeStore.id]) return true;
-        return getStockQty(item.product.id, activeStore.id) < item.quantity;
-      });
-
-      const allItemsResolved =
-        unavailableNow.length === 0 &&
-        unmatchedNow.length === 0 &&
-        !hasExistingUnresolved;
-
-      if (!isShopClosed && readyToAutoAdd.length > 0) {
-        const autoAddPayload = readyToAutoAdd.map((item) => ({
-          productId: item.product!.id,
-          quantity: item.quantity,
-        }));
-        onAddItemsToStore(activeStore.id, autoAddPayload, false, {
-          navigateToCatalogue: allItemsResolved,
-        });
-        setAutoAddedProductIds((prev) =>
-          Array.from(new Set([...prev, ...autoAddPayload.map((a) => a.productId)]))
-        );
-        if (allItemsResolved) {
-          onClose();
-          return;
-        }
+    try {
+      if (shouldSkipServerApi()) {
+        await runBrowserOcrFallback();
+        return;
       }
 
-      setAutoAddSummary({
-        addedCount: isShopClosed ? 0 : readyToAutoAdd.length,
-        unavailableCount: unavailableNow.length,
-        unmatchedCount: unmatchedNow.length,
-        shopName: lang === 'kn' ? activeStore.nameKn : activeStore.nameEn,
-      });
-    } catch {
+      let useClientFallback = false;
+      try {
+        const catalogHints = catalog.map((p) => `${p.nameEn} (${p.nameKn})`);
+        const res = await fetch(apiUrl('/api/ocr-chitha'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            imageBase64: dataUrl,
+            mimeType,
+            catalogHints,
+          }),
+        });
+
+        if (isStaticApiResponseUnavailable(res)) {
+          markServerApiUnavailable();
+          useClientFallback = true;
+        } else {
+          const rawText = (await res.text()).trim();
+          let payload: {
+            items?: ExtractedOcrItem[];
+            error?: string;
+          } | null = null;
+
+          if (rawText.startsWith('{')) {
+            try {
+              payload = JSON.parse(rawText);
+            } catch {
+              payload = null;
+            }
+          }
+
+          if (!res.ok || !payload) {
+            setOcrError(
+              payload?.error ||
+                'Could not read grocery list image right now. Please try again.'
+            );
+            return;
+          }
+
+          applyExtractedOcrItems(payload.items ?? []);
+          return;
+        }
+      } catch {
+        useClientFallback = true;
+      }
+
+      if (useClientFallback) {
+        await runBrowserOcrFallback();
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
       setOcrError(
-        lang === 'kn'
-          ? 'ಸರ್ವರ್ ಸಂಪರ್ಕದಲ್ಲಿ ದೋಷವಾಗಿದೆ. ದಯವಿಟ್ಟು ಮತ್ತೆ ಪ್ರಯತ್ನಿಸಿ.'
-          : 'Network error while reading the image. Please check your connection and retry.'
+        msg ||
+          (lang === 'kn'
+            ? 'ಚಿತ್ರವನ್ನು ಓದಲು ಸಾಧ್ಯವಾಗಲಿಲ್ಲ. ದಯವಿಟ್ಟು ಸ್ಪಷ್ಟವಾದ ಫೋಟೋ ಬಳಸಿ ಅಥವಾ ಧ್ವನಿ/ಟೈಪಿಂಗ್ ಪ್ರಯತ್ನಿಸಿ.'
+            : 'Could not read the image in your browser. Please try a clearer photo, Voice Typing, or type the list below.')
       );
     } finally {
       setIsScanningImage(false);
+      setOcrProgress(null);
     }
   };
 
@@ -801,7 +858,10 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
                     <button
                       key={sl.code}
                       type="button"
-                      onClick={() => setSpeechLang(sl.code)}
+                      onClick={() => {
+                        voice.clearError();
+                        setSpeechLang(sl.code);
+                      }}
                       className={`rounded-full px-2.5 py-1 transition-all ${
                         speechLang === sl.code
                           ? 'bg-white text-[#1F241F] shadow-2xs'
@@ -927,9 +987,11 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
                       <p className="mt-0.5 inline-flex items-center gap-1.5 text-[11px] font-medium text-[#236B48]">
                         <Loader2 className="h-3 w-3 animate-spin" />
                         <span>
-                          {lang === 'kn'
-                            ? 'ಪಟ್ಟಿ ಮತ್ತು ತೂಕವನ್ನು ಓದಲಾಗುತ್ತಿದೆ...'
-                            : 'Reading grocery items & weights...'}
+                          {ocrProgress
+                            ? `${ocrProgress.stage} ${ocrProgress.percent}%`
+                            : lang === 'kn'
+                              ? 'ಪಟ್ಟಿ ಮತ್ತು ತೂಕವನ್ನು ಓದಲಾಗುತ್ತಿದೆ...'
+                              : 'Reading grocery items & weights...'}
                         </span>
                       </p>
                     ) : ocrError ? (

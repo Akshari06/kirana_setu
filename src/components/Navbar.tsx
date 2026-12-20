@@ -95,6 +95,7 @@ export const Navbar: React.FC<NavbarProps> = ({
 
   const voice = useVoiceRecognition({
     speechLang,
+    continuous: false,
     onFinalTranscript: (transcript) => {
       const hasMultipleItems =
         /,|;|\band\b|\baur\b|\bmattu\b|और|ಮತ್ತು/i.test(transcript) ||
