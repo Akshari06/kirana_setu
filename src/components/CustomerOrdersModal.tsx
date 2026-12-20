@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { User } from 'firebase/auth';
+import { resolveAssetUrl } from '../utils/assetUrl';
 import {
   AlertTriangle,
   Banknote,
@@ -1321,7 +1322,7 @@ export const CustomerOrdersModal: React.FC<CustomerOrdersModalProps> = ({
             </div>
             <div className="bg-[#FCFBF7] p-4 flex items-center justify-center">
               <img
-                src={lightboxProofUrl}
+                src={resolveAssetUrl(lightboxProofUrl)}
                 alt="Uploaded UPI Payment Proof"
                 className="max-h-[68vh] w-auto rounded-lg border border-[#ECE7DC] bg-white object-contain"
               />

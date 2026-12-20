@@ -1,3 +1,4 @@
+import { apiUrl } from '../utils/assetUrl';
 import {
   collection,
   deleteDoc,
@@ -1394,7 +1395,7 @@ export interface AvailableRegistrationShop {
 export async function fetchAvailableRegistrationShops(): Promise<
   AvailableRegistrationShop[]
 > {
-  const res = await fetch('/api/owner/available-shops');
+  const res = await fetch(apiUrl('/api/owner/available-shops'));
   if (!res.ok) {
     throw new Error('Could not load available shop registration slots.');
   }
@@ -1492,7 +1493,7 @@ export async function checkShopRegistrationDuplicate(payload: {
   ignoreShopId?: string;
 }): Promise<{ duplicate: boolean; reason?: string; matchedShopName?: string }> {
   try {
-    const res = await fetch('/api/shops/check-duplicate', {
+    const res = await fetch(apiUrl('/api/shops/check-duplicate'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -1529,7 +1530,7 @@ export interface RegisteredShopPin {
  */
 export async function fetchRegisteredShopLocations(): Promise<RegisteredShopPin[]> {
   try {
-    const res = await fetch('/api/shops/registered-locations');
+    const res = await fetch(apiUrl('/api/shops/registered-locations'));
     if (!res.ok) return [];
     const data = (await res.json()) as { shops?: RegisteredShopPin[] };
     return Array.isArray(data.shops) ? data.shops : [];
@@ -1575,7 +1576,7 @@ export async function revalidateBasketForShopOnServer(
   }
   try {
     const idToken = await user.getIdToken();
-    const res = await fetch('/api/basket/revalidate-shop', {
+    const res = await fetch(apiUrl('/api/basket/revalidate-shop'), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -2265,7 +2266,7 @@ export async function updateShopTimingsAndStatus(
 
   try {
     const idToken = await user.getIdToken();
-    await fetch(`/api/owner/shops/${encodeURIComponent(shopId)}/live-status`, {
+    await fetch(apiUrl(`/api/owner/shops/${encodeURIComponent(shopId)}/live-status`), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -2741,7 +2742,7 @@ async function assertCheckoutAllowedByServer(params: {
     throw new Error('Please sign in to validate your checkout.');
   }
   const idToken = await user.getIdToken();
-  const res = await fetch('/api/orders/validate-checkout', {
+  const res = await fetch(apiUrl('/api/orders/validate-checkout'), {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',

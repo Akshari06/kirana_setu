@@ -1,5 +1,6 @@
 import QRCode from 'qrcode';
 import type { UpiChannel } from '../types';
+import { apiUrl } from '../utils/assetUrl';
 
 export const SUPPORTED_UPI_APPS = [
   'Google Pay',
@@ -376,7 +377,7 @@ export async function uploadPaymentScreenshot(
   }
 
   const dataUrl = await readFileAsDataUrl(file);
-  const res = await fetch('/api/payments/upload-proof', {
+  const res = await fetch(apiUrl('/api/payments/upload-proof'), {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',

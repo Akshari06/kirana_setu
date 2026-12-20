@@ -1,4 +1,5 @@
 import { AddressFormFields, Language, UserLocation } from '../types';
+import { apiUrl } from '../utils/assetUrl';
 
 export type GeolocationErrorCode =
   | 'permission-denied'
@@ -307,7 +308,7 @@ export async function reverseGeocodeNominatim(
 
   let raw: NominatimResponseRaw | null = null;
   try {
-    const res = await fetch(`/api/geocode/reverse?${params.toString()}`, {
+    const res = await fetch(apiUrl(`/api/geocode/reverse?${params.toString()}`), {
       headers: { Accept: 'application/json' },
       signal,
     });

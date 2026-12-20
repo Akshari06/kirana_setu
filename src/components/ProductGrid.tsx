@@ -35,6 +35,7 @@ import {
   getStockAvailabilityStatus,
 } from '../utils/unitMath';
 import { CartItem, Language } from '../types';
+import { findCategoryPhotoFallback } from '../utils/productImageAuto';
 import { ProductImage } from './ProductImage';
 
 interface ProductGridProps {
@@ -795,6 +796,7 @@ export const ProductGrid: React.FC<ProductGridProps> = ({
                 <div className="product-image-container rounded-xl border border-[#F3EEE5]">
                   <ProductImage
                     src={product.image}
+                    fallbackSrc={findCategoryPhotoFallback(product.category, customCategories)}
                     alt={`${product.nameEn} (${product.nameKn})`}
                     showPlaceholderLabel
                     fallbackIconClassName="h-9 w-9 text-[#9EA29A]"

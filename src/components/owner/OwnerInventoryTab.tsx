@@ -61,6 +61,17 @@ import {
   getStockHealthStatus,
   StockAlertGroups,
 } from '../../utils/shopAnalytics';
+import {
+  apiUrl,
+  isStaticApiResponseUnavailable,
+  markServerApiUnavailable,
+  shouldSkipServerApi,
+} from '../../utils/assetUrl';
+import {
+  autoTranslateAndCategorizeClient,
+  findCategoryImageClient,
+  findProductImageClient,
+} from '../../utils/clientCatalogFallback';
 
 interface RowDraft {
   sellingUnit: SellingUnit;
@@ -638,7 +649,7 @@ export const OwnerInventoryTab: React.FC<OwnerInventoryTabProps> = ({
         throw new Error('Please sign in with your shop owner account first.');
       }
 
-      const response = await fetch('/api/catalog/process-pdf', {
+      const response = await fetch(apiUrl('/api/catalog/process-pdf'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -802,6 +813,18 @@ export const OwnerInventoryTab: React.FC<OwnerInventoryTabProps> = ({
       translated: false,
     };
     if (clean.length < 2) return fallback;
+    const customNames = customCategories.map((c) => c.nameEn);
+    const runClientTranslate = () =>
+      autoTranslateAndCategorizeClient(
+        clean,
+        sourceLang === 'kn' ? 'kn' : 'en',
+        customNames
+      );
+
+    if (shouldSkipServerApi()) {
+      return await runClientTranslate();
+    }
+
     try {
       const token = idToken ?? (await auth.currentUser?.getIdToken());
       if (!token || signal?.aborted) return fallback;
@@ -813,10 +836,10 @@ export const OwnerInventoryTab: React.FC<OwnerInventoryTabProps> = ({
               c.id !== 'Needs Classification' &&
               c.id !== 'Needs Review'
           ).map((c) => String(c.id)),
-          ...customCategories.map((c) => c.nameEn),
+          ...customNames,
         ])
       );
-      const res = await fetch('/api/catalog/translate-product-name', {
+      const res = await fetch(apiUrl('/api/catalog/translate-product-name'), {
         method: 'POST',
         signal,
         headers: {
@@ -829,7 +852,11 @@ export const OwnerInventoryTab: React.FC<OwnerInventoryTabProps> = ({
           existingCategories,
         }),
       });
-      if (!res.ok) return fallback;
+      if (isStaticApiResponseUnavailable(res)) {
+        markServerApiUnavailable();
+        return await runClientTranslate();
+      }
+      if (!res.ok) return await runClientTranslate();
       const data = (await res.json()) as {
         nameEn?: string;
         nameKn?: string;
@@ -880,7 +907,8 @@ export const OwnerInventoryTab: React.FC<OwnerInventoryTabProps> = ({
         translated: Boolean(data.translated),
       };
     } catch {
-      return fallback;
+      if (signal?.aborted) return fallback;
+      return await runClientTranslate();
     }
   };
 
@@ -898,10 +926,13 @@ export const OwnerInventoryTab: React.FC<OwnerInventoryTabProps> = ({
       (c) => c.nameEn.toLowerCase() === clean.toLowerCase() && c.image
     );
     if (existingCustom?.image) return existingCustom.image;
+    if (shouldSkipServerApi()) {
+      return await findCategoryImageClient(clean, imageQuery);
+    }
     try {
       const token = idToken ?? (await auth.currentUser?.getIdToken());
       if (!token || signal?.aborted) return null;
-      const res = await fetch('/api/catalog/find-category-image', {
+      const res = await fetch(apiUrl('/api/catalog/find-category-image'), {
         method: 'POST',
         signal,
         headers: {
@@ -913,11 +944,16 @@ export const OwnerInventoryTab: React.FC<OwnerInventoryTabProps> = ({
           imageQuery: imageQuery || clean,
         }),
       });
-      if (!res.ok) return null;
+      if (isStaticApiResponseUnavailable(res)) {
+        markServerApiUnavailable();
+        return await findCategoryImageClient(clean, imageQuery);
+      }
+      if (!res.ok) return await findCategoryImageClient(clean, imageQuery);
       const data = (await res.json()) as { imageUrl?: string | null };
-      return data.imageUrl || null;
+      return data.imageUrl || (await findCategoryImageClient(clean, imageQuery));
     } catch {
-      return null;
+      if (signal?.aborted) return null;
+      return await findCategoryImageClient(clean, imageQuery);
     }
   };
 
@@ -928,26 +964,38 @@ export const OwnerInventoryTab: React.FC<OwnerInventoryTabProps> = ({
     idToken: string | null,
     signal: AbortSignal
   ) => {
-    if (!idToken || signal.aborted) return null;
+    if (signal.aborted) return null;
+    if (shouldSkipServerApi()) {
+      return await findProductImageClient(query, skip);
+    }
     try {
-      const res = await fetch('/api/catalog/find-product-image', {
+      const res = await fetch(apiUrl('/api/catalog/find-product-image'), {
         method: 'POST',
         signal,
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
+          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
         },
         body: JSON.stringify({ query, category, skip }),
       });
-      if (!res.ok) return null;
-      return (await res.json()) as {
+      if (isStaticApiResponseUnavailable(res)) {
+        markServerApiUnavailable();
+        return await findProductImageClient(query, skip);
+      }
+      if (!res.ok) {
+        return await findProductImageClient(query, skip);
+      }
+      const data = (await res.json()) as {
         url?: string | null;
         matchedName?: string;
         totalMatches?: number;
         currentIndex?: number;
       };
+      if (data?.url) return data;
+      return await findProductImageClient(query, skip);
     } catch {
-      return null;
+      if (signal.aborted) return null;
+      return await findProductImageClient(query, skip);
     }
   };
 
@@ -1344,7 +1392,12 @@ export const OwnerInventoryTab: React.FC<OwnerInventoryTabProps> = ({
       if (!idToken) {
         throw new Error('Please sign in again to upload a product image.');
       }
-      const res = await fetch('/api/catalog/upload-product-image', {
+      if (shouldSkipServerApi()) {
+        throw new Error(
+          'Custom file upload requires the app server. Use the automatic online product photo finder instead.'
+        );
+      }
+      const res = await fetch(apiUrl('/api/catalog/upload-product-image'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -1355,6 +1408,12 @@ export const OwnerInventoryTab: React.FC<OwnerInventoryTabProps> = ({
           mimeType: file.type === 'image/png' ? 'image/png' : 'image/jpeg',
         }),
       });
+      if (isStaticApiResponseUnavailable(res)) {
+        markServerApiUnavailable();
+        throw new Error(
+          'Custom file upload requires the app server. Use the automatic online product photo finder instead.'
+        );
+      }
       const payload = (await res.json().catch(() => null)) as {
         url?: string;
         error?: string;

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { apiUrl } from '../utils/assetUrl';
 import {
   AlertCircle,
   Camera,
@@ -260,7 +261,7 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
 
     try {
       const catalogHints = catalog.map((p) => `${p.nameEn} (${p.nameKn})`);
-      const res = await fetch('/api/ocr-chitha', {
+      const res = await fetch(apiUrl('/api/ocr-chitha'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

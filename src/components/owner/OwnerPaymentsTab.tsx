@@ -22,6 +22,7 @@ import {
   isValidMerchantUpiId,
 } from '../../services/upiPayments';
 import { KiranaOrder } from '../../types';
+import { resolveAssetUrl } from '../../utils/assetUrl';
 
 type UpiFilterTab = 'awaiting' | 'verified' | 'rejected' | 'all';
 
@@ -680,7 +681,7 @@ export const OwnerPaymentsTab: React.FC<OwnerPaymentsTabProps> = ({
                           className="group relative mt-1.5 flex h-20 w-full items-center justify-center overflow-hidden rounded-lg border border-[#DCE6DF] bg-white cursor-pointer"
                         >
                           <img
-                            src={order.paymentScreenshotUrl}
+                            src={resolveAssetUrl(order.paymentScreenshotUrl)}
                             alt={`Payment screenshot for ${order.orderNumber}`}
                             className="h-full w-full object-contain"
                           />
@@ -773,7 +774,7 @@ export const OwnerPaymentsTab: React.FC<OwnerPaymentsTabProps> = ({
             </div>
             <div className="flex-1 overflow-auto bg-[#FCFBF7] p-4 flex items-center justify-center">
               <img
-                src={lightboxProof.url}
+                src={resolveAssetUrl(lightboxProof.url)}
                 alt={`Payment proof for ${lightboxProof.orderNumber}`}
                 className="max-h-[70vh] w-auto rounded-lg border border-[#ECE7DC] bg-white object-contain"
               />

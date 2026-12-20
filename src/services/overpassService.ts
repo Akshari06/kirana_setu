@@ -1,4 +1,5 @@
 import { computeDistanceKm, STORES } from '../data/stores';
+import { apiUrl } from '../utils/assetUrl';
 import {
   Language,
   OsmDiscoveredShop,
@@ -397,7 +398,7 @@ async function fetchRawOverpassElements(
   });
   let proxyErrorMsg: string | null = null;
   try {
-    const proxyRes = await fetch(`/api/osm/nearby-shops?${params.toString()}`, {
+    const proxyRes = await fetch(apiUrl(`/api/osm/nearby-shops?${params.toString()}`), {
       headers: { Accept: 'application/json' },
       signal,
     });
