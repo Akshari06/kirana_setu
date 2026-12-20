@@ -43,7 +43,7 @@
   align-items: center;
   background-color: #ffffff;
   overflow: hidden;
-  padding: 10px;
+  padding: 6px;
 }
 
 @media (min-width: 640px) {

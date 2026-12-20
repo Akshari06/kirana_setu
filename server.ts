@@ -7,6 +7,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { promisify } from 'util';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import sharp from 'sharp';
 
 const execFileAsync = promisify(execFile);
 
@@ -1130,16 +1131,23 @@ async function startServer() {
         }
       }
 
+      // Remove background & tightly fit into a 600x600 transparent card canvas so it matches studio catalog cards
+      const cutout = await removeBackgroundAndFitToCard(imgBuffer, detectedExt);
       const productsDir = await ensureWritableAssetSubdir('products');
-      const safeFilename = `custom_${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}.${detectedExt}`;
+      const finalBytes = cutout.buffer ?? (await fitPlainImageToCard(imgBuffer, detectedExt));
+      const finalExt = detectAllowedProofImageExt(finalBytes) ?? 'webp';
+      const safeFilename = `custom_${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}_nobg.${finalExt}`;
       const destPath = path.resolve(productsDir, safeFilename);
       if (!destPath.startsWith(productsDir + path.sep)) {
         res.status(400).json({ error: 'Invalid storage path.' });
         return;
       }
 
-      await fs.promises.writeFile(destPath, imgBuffer);
-      res.json({ url: `/assets/products/${safeFilename}` });
+      await fs.promises.writeFile(destPath, finalBytes);
+      res.json({
+        url: `/assets/products/${safeFilename}`,
+        backgroundRemoved: cutout.ok,
+      });
     } catch (err) {
       console.error('Product image upload error:', err instanceof Error ? err.message : err);
       res.status(500).json({ error: 'Could not upload product image right now.' });
@@ -1509,22 +1517,30 @@ async function startServer() {
   // Batched single-call Gemini Vision selector: inspects up to 3 candidates in parallel inside one fast request
   async function selectBestCleanPhotoIndex(
     ai: GoogleGenAI | null,
-    items: Array<{ buffer: Buffer; ext: 'jpg' | 'png' | 'webp' }>,
-    mode: 'product' | 'category'
+    items: Array<{ buffer: Buffer; ext: 'jpg' | 'png' | 'webp'; name?: string }>,
+    mode: 'product' | 'category',
+    targetName?: string
   ): Promise<{ bestIndex: number; rejectedIndices: number[] }> {
     if (items.length === 0) return { bestIndex: -1, rejectedIndices: [] };
     if (!ai) return { bestIndex: 0, rejectedIndices: [] };
 
+    const safeTarget = (targetName || '').trim().slice(0, 80);
     const criteria =
       mode === 'product'
-        ? `Pick the BEST CLEAN online grocery product photo.
-Reject any image that has:
-- human hands, fingers, arm, face, or person holding/touching the item
-- phone/computer/TV screen, messy room, kitchen counter, floor, bed, or crowded shop shelf
-- blurry, dark, cropped, sideways, or unreadable product
-- logo-only graphic, diagram, drawing, or text watermark poster
-Accept a clean, bright, sharp product packshot OR clean studio/isolated photo of the fresh fruit/vegetable/staple on a clean/plain/neutral background.`
-        : `Pick the BEST CLEAN grocery category card photograph.
+        ? `Pick the BEST CLEAN online grocery product photo${safeTarget ? ` for "${safeTarget}"` : ''}.
+
+HARD REJECT (put ONLY these indices in rejectedIndices):
+- human hands, fingers, arm, face, or person holding or touching the product
+- phone, computer, or TV screen visible in the image
+- crowded shop aisle/shelf full of distracting unrelated items, messy room/bed/floor, or heavy clutter
+- wrong/unrelated product${safeTarget ? ` (does NOT look like "${safeTarget}")` : ''}, logo-only graphic, building, city, map, chart, diagram, drawing, or poster
+- camera brand watermark text (like "REDMI", "SHOT ON", "AI QUAD CAMERA") or heavily cropped close-up where the product pack edges are cut off
+- completely blurry, pitch dark, sideways, or unreadable product
+
+ACCEPT & RANK for bestIndex:
+1st choice: ENTIRE product/package or fresh produce clearly visible inside the frame with background space around all 4 sides, on a plain/white/neutral background (ideal for clean background removal).
+2nd choice (only if no full-frame plain-bg shot passes): clear, sharp, uncropped full product on a simple surface with NO human hands, NO screens, NO watermarks, and NO heavy clutter.`
+        : `Pick the BEST CLEAN grocery category card photograph${safeTarget ? ` for "${safeTarget}"` : ''}.
 Reject any image that has:
 - human hands/fingers/selfies holding objects
 - phone/computer screens
@@ -1540,7 +1556,7 @@ Accept a clean, bright, recognizable photograph showing the grocery category ite
         text: `${criteria}
 
 You are given ${items.length} candidate image(s), numbered index 0 to ${items.length - 1} in order.
-Return JSON: { "bestIndex": number (-1 if NONE pass), "rejectedIndices": number[] (all indices that fail the cleanliness rules) }. Output JSON only.`,
+Return JSON: { "bestIndex": number (-1 ONLY if EVERY image violates a HARD REJECT rule), "rejectedIndices": number[] (ONLY indices that violate a HARD REJECT rule) }. Output JSON only.`,
       },
     ];
 
@@ -1552,7 +1568,8 @@ Return JSON: { "bestIndex": number (-1 if NONE pass), "rejectedIndices": number[
           : item.ext === 'webp'
             ? 'image/webp'
             : 'image/jpeg';
-      inputParts.push({ type: 'text', text: `Candidate index ${i}:` });
+      const label = item.name ? `Candidate index ${i} (${item.name.slice(0, 60)}):` : `Candidate index ${i}:`;
+      inputParts.push({ type: 'text', text: label });
       inputParts.push({
         type: 'image',
         mime_type: mimeType,
@@ -1620,7 +1637,146 @@ Return JSON: { "bestIndex": number (-1 if NONE pass), "rejectedIndices": number[
       return { bestIndex: 0, rejectedIndices: [] };
     })();
 
-    return withTimeout(callPromise, 5500, { bestIndex: 0, rejectedIndices: [] });
+    return withTimeout(callPromise, 6500, { bestIndex: 0, rejectedIndices: [] });
+  }
+
+  let bgRemoverModulePromise: Promise<typeof import('@imgly/background-removal-node')> | null = null;
+  function getBgRemover() {
+    if (!bgRemoverModulePromise) {
+      bgRemoverModulePromise = import('@imgly/background-removal-node');
+    }
+    return bgRemoverModulePromise;
+  }
+
+  // Fits an image cleanly (centered, trimmed uniform outer margins, transparent canvas) into a 600x600 card WebP
+  async function fitPlainImageToCard(imgBuffer: Buffer, _ext: string): Promise<Buffer> {
+    const CARD_SIZE = 600;
+    const INNER_MAX = 548; // ~91% balanced fill inside every square product card
+    try {
+      const trimmed = await sharp(imgBuffer)
+        .rotate()
+        .trim({ threshold: 16 })
+        .toBuffer({ resolveWithObject: true })
+        .catch(() => sharp(imgBuffer).rotate().toBuffer({ resolveWithObject: true }));
+      const resized = await sharp(trimmed.data)
+        .resize(INNER_MAX, INNER_MAX, { fit: 'inside', withoutEnlargement: false })
+        .toBuffer();
+      return await sharp({
+        create: {
+          width: CARD_SIZE,
+          height: CARD_SIZE,
+          channels: 4,
+          background: { r: 0, g: 0, b: 0, alpha: 0 },
+        },
+      })
+        .composite([{ input: resized, gravity: 'centre' }])
+        .webp({ quality: 92, alphaQuality: 100 })
+        .toBuffer();
+    } catch {
+      return imgBuffer;
+    }
+  }
+
+  // Removes background locally (no paid API) -> trims tightly -> centers on a 600x600 transparent WebP card
+  async function removeBackgroundAndFitToCard(
+    imgBuffer: Buffer,
+    ext: 'jpg' | 'png' | 'webp'
+  ): Promise<{ ok: boolean; buffer: Buffer | null; opaqueRatio: number }> {
+    const CARD_SIZE = 600;
+    const INNER_MAX = 548;
+    const mimeType = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
+    try {
+      const normalizedPng = await sharp(imgBuffer)
+        .rotate()
+        .resize(768, 768, { fit: 'inside', withoutEnlargement: true })
+        .png()
+        .toBuffer();
+
+      const { removeBackground } = await getBgRemover();
+      const cutoutBlob = await removeBackground(
+        new Blob([new Uint8Array(normalizedPng)], { type: 'image/png' }),
+        {
+          model: 'small',
+          output: { format: 'image/png' },
+        }
+      );
+      const cutoutPng = Buffer.from(await cutoutBlob.arrayBuffer());
+      const raw = await sharp(cutoutPng)
+        .ensureAlpha()
+        .raw()
+        .toBuffer({ resolveWithObject: true });
+
+      const { width, height } = raw.info;
+      const total = Math.max(1, width * height);
+      let opaqueCount = 0;
+      let minX = width;
+      let minY = height;
+      let maxX = -1;
+      let maxY = -1;
+      for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+          const a = raw.data[(y * width + x) * 4 + 3];
+          if (a > 160) {
+            opaqueCount++;
+            if (x < minX) minX = x;
+            if (y < minY) minY = y;
+            if (x > maxX) maxX = x;
+            if (y > maxY) maxY = y;
+          }
+        }
+      }
+
+      const opaqueRatio = opaqueCount / total;
+      const boxW = maxX > minX ? (maxX - minX + 1) / width : 0;
+      const boxH = maxY > minY ? (maxY - minY + 1) / height : 0;
+
+      // Guard against broken cutouts where an edge-to-edge white pouch loses its body & only a small logo remains
+      if (opaqueRatio < 0.14 || boxW < 0.18 || boxH < 0.18) {
+        return { ok: false, buffer: null, opaqueRatio };
+      }
+
+      // If almost no background was removed (>96% opaque), check if the input was already a flat edge-to-edge photo
+      if (opaqueRatio > 0.96) {
+        const fitted = await fitPlainImageToCard(imgBuffer, ext);
+        return { ok: true, buffer: fitted, opaqueRatio };
+      }
+
+      // If cutout shrunk drastically inside a frame where a huge pack touched the edges, mark suspect so we can prefer a full-frame shot
+      if (opaqueRatio < 0.30 && boxW < 0.72 && boxH < 0.72 && mimeType !== 'image/png') {
+        const edgeMeta = await sharp(imgBuffer).stats();
+        const avgStd =
+          edgeMeta.channels.slice(0, 3).reduce((acc, c) => acc + c.stdev, 0) /
+          Math.max(1, Math.min(3, edgeMeta.channels.length));
+        if (avgStd > 52) {
+          return { ok: false, buffer: null, opaqueRatio };
+        }
+      }
+
+      const trimmed = await sharp(cutoutPng)
+        .trim({ background: { r: 0, g: 0, b: 0, alpha: 0 }, threshold: 12 })
+        .toBuffer({ resolveWithObject: true });
+
+      const resized = await sharp(trimmed.data)
+        .resize(INNER_MAX, INNER_MAX, { fit: 'inside', withoutEnlargement: false })
+        .toBuffer();
+
+      const fittedWebp = await sharp({
+        create: {
+          width: CARD_SIZE,
+          height: CARD_SIZE,
+          channels: 4,
+          background: { r: 0, g: 0, b: 0, alpha: 0 },
+        },
+      })
+        .composite([{ input: resized, gravity: 'centre' }])
+        .webp({ quality: 92, alphaQuality: 100 })
+        .toBuffer();
+
+      return { ok: true, buffer: fittedWebp, opaqueRatio };
+    } catch (err) {
+      console.error('Background removal error:', err instanceof Error ? err.message : err);
+      return { ok: false, buffer: null, opaqueRatio: 0 };
+    }
   }
 
   async function downloadImageCandidate(
@@ -2011,51 +2167,81 @@ Keep every name under 80 characters. Output JSON only.`;
     const cached = wikiCandidatesCache.get(cacheKey);
     if (cached) return cached;
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 4000);
-    try {
-      const apiUrl = `https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrlimit=${Math.min(8, Math.max(2, limit))}&gsrsearch=${encodeURIComponent(clean)}&prop=pageimages&piprop=thumbnail&pithumbsize=480&format=json`;
-      const resp = await fetch(apiUrl, {
-        signal: controller.signal,
-        headers: { 'User-Agent': 'KiranaSetu/1.0 (https://kiranasetu.app; catalog image lookup)' },
-      });
-      if (!resp.ok) return [];
-      const data = (await resp.json()) as {
-        query?: {
-          pages?: Record<
-            string,
-            {
-              title?: string;
-              index?: number;
-              thumbnail?: { source?: string; width?: number; height?: number };
-            }
-          >;
-        };
+    const timeout = setTimeout(() => controller.abort(), 4200);
+    const headers = { 'User-Agent': 'KiranaSetu/1.0 (https://kiranasetu.app; catalog image lookup)' };
+    type WikiResp = {
+      query?: {
+        pages?: Record<
+          string,
+          {
+            title?: string;
+            index?: number;
+            thumbnail?: { source?: string; width?: number; height?: number };
+          }
+        >;
       };
-      const pages = Object.values(data.query?.pages ?? {}).sort(
-        (a, b) => (a.index ?? 99) - (b.index ?? 99)
-      );
-      const bannedTitleRe = /\b(logo|flag|icon|map|chart|diagram|painting|maggot|disease|virus|list of|company|corporation|history|museum|festival|forbidden)\b/i;
+    };
+    try {
+      const exactUrl = `https://en.wikipedia.org/w/api.php?action=query&titles=${encodeURIComponent(clean)}&redirects=1&prop=pageimages&piprop=thumbnail&pithumbsize=480&format=json`;
+      const searchUrl = `https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrlimit=${Math.min(8, Math.max(2, limit))}&gsrsearch=${encodeURIComponent(clean)}&prop=pageimages&piprop=thumbnail&pithumbsize=480&format=json`;
+      const [exactResp, searchResp] = await Promise.all([
+        fetch(exactUrl, { signal: controller.signal, headers }).catch(() => null),
+        fetch(searchUrl, { signal: controller.signal, headers }).catch(() => null),
+      ]);
+      const exactData = exactResp && exactResp.ok ? ((await exactResp.json()) as WikiResp) : null;
+      const searchData = searchResp && searchResp.ok ? ((await searchResp.json()) as WikiResp) : null;
+
+      const bannedTitleRe =
+        /\b(logo|flag|icon|map|chart|diagram|painting|maggot|disease|virus|list of|company|corporation|history|museum|festival|forbidden|city|town|county|state|river|mountain|lake|person|actor|politician|film|movie|song|album|book|band|team|club|university|building|airport|station|bridge|war|battle|treaty|disambiguation|company|group|limited|ltd|corp|inc)\b/i;
+      const queryLower = clean.toLowerCase();
+      const queryWords = queryLower
+        .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+        .split(/\s+/)
+        .filter((w) => w.length >= 3);
+
+      const seenUrls = new Set<string>();
       const out: Array<{ url: string; name: string }> = [];
-      for (const p of pages) {
-        const title = (p.title ?? '').trim();
-        const src = (p.thumbnail?.source ?? '').trim();
-        if (!src || !title || bannedTitleRe.test(title)) continue;
-        if (/\.svg(\.png)?(\?|$)/i.test(src)) continue;
-        let parsedUrl: URL;
-        try {
-          parsedUrl = new URL(src);
-        } catch {
-          continue;
+
+      const pushPages = (data: WikiResp | null, isExact: boolean) => {
+        if (!data?.query?.pages) return;
+        const pages = Object.values(data.query.pages).sort(
+          (a, b) => (a.index ?? 99) - (b.index ?? 99)
+        );
+        for (const p of pages) {
+          const title = (p.title ?? '').trim();
+          const src = (p.thumbnail?.source ?? '').trim();
+          if (!src || !title || seenUrls.has(src)) continue;
+          if (!isExact && bannedTitleRe.test(title)) continue;
+          if (/\.svg(\.png)?(\?|$)/i.test(src)) continue;
+          if (/ketchup/i.test(title) && !/ketchup|sauce/i.test(queryLower)) continue;
+          const titleLower = title.toLowerCase();
+          if (!isExact && queryWords.length > 0 && !queryWords.some((w) => titleLower.includes(w))) {
+            continue;
+          }
+          // Even for exact redirect results, block banned non-grocery pages like companies/cities
+          if (isExact && bannedTitleRe.test(title)) continue;
+          let parsedUrl: URL;
+          try {
+            parsedUrl = new URL(src);
+          } catch {
+            continue;
+          }
+          if (
+            parsedUrl.protocol !== 'https:' ||
+            (parsedUrl.hostname !== 'upload.wikimedia.org' &&
+              parsedUrl.hostname !== 'thumb.wikimedia.org')
+          ) {
+            continue;
+          }
+          seenUrls.add(src);
+          out.push({ url: src, name: title });
         }
-        if (
-          parsedUrl.protocol !== 'https:' ||
-          (parsedUrl.hostname !== 'upload.wikimedia.org' &&
-            parsedUrl.hostname !== 'thumb.wikimedia.org')
-        ) {
-          continue;
-        }
-        out.push({ url: src, name: title });
-      }
+      };
+
+      // Prioritize exact Wikipedia article thumbnail first (fixes Tomato -> Tomato_je.jpg, Sugar, Onion, Potato, Mango, Salt!)
+      pushPages(exactData, true);
+      pushPages(searchData, false);
+
       setBoundedCache(wikiCandidatesCache, cacheKey, out, 300);
       return out;
     } catch {
@@ -2210,8 +2396,9 @@ Return ok=true ONLY if it is a clean, bright, recognizable photograph showing th
 
         const { bestIndex, rejectedIndices } = await selectBestCleanPhotoIndex(
           ai,
-          valid.map((v) => ({ buffer: v.buffer, ext: v.ext })),
-          'category'
+          valid.map((v) => ({ buffer: v.buffer, ext: v.ext, name: v.candidate.name })),
+          'category',
+          categoryName
         );
         for (const rIdx of rejectedIndices) {
           setBoundedCache(cleanPhotoVerdictCache, `cat:${valid[rIdx].candidate.hash}`, false, 600);
@@ -2326,12 +2513,15 @@ Return ok=true ONLY if it is a clean, bright, recognizable photograph showing th
         tokens: string[]
       ) => {
         const seen = new Set<string>();
+        const cleanedLower = cleanedQuery.toLowerCase();
+        const unrelatedSnackRe = /\b(cookie|cookies|bagel|bagels|chip|chips|cracker|cake|ice|candy|soda|cereal|ramen|pizza|burger|soup|sandwich|flavou?red|salted)\b/i;
+        const queryHasSnackWord = unrelatedSnackRe.test(cleanedLower);
         const scored: Array<{ url: string; name: string; score: number; hash: string }> = [];
         for (const hit of rawHits) {
-          // Prefer compact 400px packshot thumbnail (~10x faster download & Vision upload) over multi-MB raw image
+          // Prefer sharp 400px front packshot (~20-40KB, crisp for Gemini Vision) over blurry 200px thumbnail
           const candidateUrl =
-            (typeof hit.image_front_small_url === 'string' && hit.image_front_small_url.trim()) ||
             (typeof hit.image_front_url === 'string' && hit.image_front_url.trim()) ||
+            (typeof hit.image_front_small_url === 'string' && hit.image_front_small_url.trim()) ||
             (typeof hit.image_front_thumb_url === 'string' && hit.image_front_thumb_url.trim()) ||
             '';
           if (!candidateUrl || seen.has(candidateUrl)) continue;
@@ -2344,29 +2534,42 @@ Return ok=true ONLY if it is a clean, bright, recognizable photograph showing th
           if (parsedUrl.protocol !== 'https:' || parsedUrl.hostname !== 'images.openfoodfacts.org') {
             continue;
           }
+          const prodName = (hit.product_name || '').trim();
           const brandStr = Array.isArray(hit.brands)
             ? hit.brands.join(' ')
             : typeof hit.brands === 'string'
               ? hit.brands
               : '';
-          const candidateText = `${hit.product_name || ''} ${brandStr}`.toLowerCase();
+          const candidateText = `${prodName} ${brandStr}`.toLowerCase();
           const candidateTokens = new Set(tokenize(candidateText));
           let matched = 0;
+          let exactWordMatched = 0;
           for (const t of tokens) {
-            if (candidateText.includes(t) || candidateTokens.has(t)) matched += 1;
+            if (candidateTokens.has(t)) {
+              matched += 1;
+              exactWordMatched += 1;
+            } else if (candidateText.includes(t)) {
+              matched += 0.6;
+            }
           }
           if (tokens.length > 0 && matched === 0) continue;
 
+          // Strongly penalize snack/baked hits for raw single-word staples (e.g. "Sugar Sugar Cookies", "Onion Bagel")
+          const snackPenalty =
+            !queryHasSnackWord && tokens.length === 1 && unrelatedSnackRe.test(prodName) ? 75 : 0;
           const isIndianBarcode = typeof hit.code === 'string' && hit.code.startsWith('890');
           const isIndiaTag = Array.isArray(hit.countries_tags) && hit.countries_tags.includes('en:india');
+          const exactNameBonus = prodName.toLowerCase() === cleanedLower ? 45 : 0;
           const exactRatio = tokens.length > 0 ? matched / tokens.length : 0.5;
-          const lengthPenalty = Math.min(20, Math.abs((hit.product_name || '').length - cleanedQuery.length) * 0.2);
+          const lengthPenalty = Math.min(25, Math.abs(prodName.length - cleanedQuery.length) * 0.3);
           const score =
             exactRatio * 100 +
-            matched * 18 +
+            exactWordMatched * 22 +
+            exactNameBonus +
             (isIndianBarcode ? 35 : 0) +
             (isIndiaTag ? 22 : 0) -
-            lengthPenalty;
+            lengthPenalty -
+            snackPenalty;
 
           const hash = crypto.createHash('sha1').update(candidateUrl).digest('hex').slice(0, 14);
           if (cleanPhotoVerdictCache.get(`prod:${hash}`) === false) continue;
@@ -2374,7 +2577,7 @@ Return ok=true ONLY if it is a clean, bright, recognizable photograph showing th
           seen.add(candidateUrl);
           scored.push({
             url: candidateUrl,
-            name: (hit.product_name || cleanedQuery).trim(),
+            name: prodName || cleanedQuery,
             score,
             hash,
           });
@@ -2384,11 +2587,32 @@ Return ok=true ONLY if it is a clean, bright, recognizable photograph showing th
 
       let candidates = buildScored(hits, queryTokens);
 
-      // If strict multi-word query returned nothing, try core 2 words
+      // If strict multi-word query returned nothing, try core 2 words;
+      // for ambiguous 1-word grocery staples (e.g. "salt" where Wikipedia shows a mine rock/city), try a grocery-specific alias.
       if (candidates.length === 0 && queryTokens.length >= 3) {
         const reduced = queryTokens.slice(-2).join(' ');
         hits = await queryOpenFoodFacts(reduced);
         candidates = buildScored(hits, queryTokens.slice(-2));
+      } else if (candidates.length === 0 && queryTokens.length === 1) {
+        const singleWordAliases: Record<string, string> = {
+          salt: 'table salt',
+          oil: 'cooking oil',
+          atta: 'wheat atta',
+          flour: 'wheat flour',
+          dal: 'toor dal',
+          sugar: 'white sugar',
+          tea: 'tea powder',
+          coffee: 'instant coffee',
+          rice: 'basmati rice',
+          milk: 'fresh milk',
+          butter: 'salted butter',
+          soap: 'bath soap',
+        };
+        const alias = singleWordAliases[queryTokens[0]];
+        if (alias) {
+          hits = await queryOpenFoodFacts(alias);
+          candidates = buildScored(hits, tokenize(alias));
+        }
       }
 
       const productsDir = await ensureWritableAssetSubdir('products');
@@ -2402,44 +2626,42 @@ Return ok=true ONLY if it is a clean, bright, recognizable photograph showing th
         if (list.length === 0) return null;
         const startIdx = skip % list.length;
         const ordered: Array<{ candidate: (typeof list)[number]; originalIndex: number }> = [];
-        const maxInspect = Math.min(6, list.length);
+        const maxInspect = Math.min(9, list.length);
         for (let offset = 0; offset < maxInspect; offset++) {
           const idx = (startIdx + offset) % list.length;
           ordered.push({ candidate: list[idx], originalIndex: idx });
         }
 
-        // Instant hit if a candidate is already cached locally and verified clean
+        // Instant hit if a background-free fitted WebP cutout is already cached locally
         for (const entry of ordered) {
           if (cleanPhotoVerdictCache.get(`prod:${entry.candidate.hash}`) !== true) continue;
-          for (const ext of ['jpg', 'png', 'webp']) {
-            const cachedPath = path.resolve(productsDir, `auto_${entry.candidate.hash}.${ext}`);
-            if (cachedPath.startsWith(productsDir + path.sep) && fs.existsSync(cachedPath)) {
-              return {
-                url: `/assets/products/auto_${entry.candidate.hash}.${ext}`,
-                source,
-                matchedName: entry.candidate.name,
-                totalMatches: list.length,
-                currentIndex: entry.originalIndex,
-              };
-            }
+          const nobgPath = path.resolve(productsDir, `auto_${entry.candidate.hash}_nobg.webp`);
+          if (nobgPath.startsWith(productsDir + path.sep) && fs.existsSync(nobgPath)) {
+            return {
+              url: `/assets/products/auto_${entry.candidate.hash}_nobg.webp`,
+              source,
+              matchedName: entry.candidate.name,
+              totalMatches: list.length,
+              currentIndex: entry.originalIndex,
+              backgroundRemoved: true,
+            };
           }
         }
 
-        // Otherwise download & verify in parallel batches of 3
+        // Keep one fallback candidate only if EVERY cutout fails sanity check (never lose a real product photo)
+        let fallbackPlain: {
+          entry: (typeof ordered)[number];
+          buffer: Buffer;
+          ext: 'jpg' | 'png' | 'webp';
+        } | null = null;
+
+        // Download & verify in parallel batches of 3, then run local background removal + 600x600 transparent card fit ONLY on the winner
         for (let b = 0; b < ordered.length; b += 3) {
           const batch = ordered.slice(b, b + 3);
           const downloads = await Promise.all(
             batch.map(async (entry) => {
-              // Reuse already-downloaded file bytes if present on disk
-              for (const ext of ['jpg', 'png', 'webp'] as const) {
-                const cachedPath = path.resolve(productsDir, `auto_${entry.candidate.hash}.${ext}`);
-                if (cachedPath.startsWith(productsDir + path.sep) && fs.existsSync(cachedPath)) {
-                  const buf = await fs.promises.readFile(cachedPath).catch(() => null);
-                  if (buf) return { buffer: buf, ext, alreadyOnDisk: true };
-                }
-              }
-              const fresh = await downloadImageCandidate(entry.candidate.url, 600, 3800);
-              return fresh ? { ...fresh, alreadyOnDisk: false } : null;
+              const fresh = await downloadImageCandidate(entry.candidate.url, 600, 4200);
+              return fresh;
             })
           );
 
@@ -2447,7 +2669,6 @@ Return ok=true ONLY if it is a clean, bright, recognizable photograph showing th
             entry: (typeof batch)[number];
             buffer: Buffer;
             ext: 'jpg' | 'png' | 'webp';
-            alreadyOnDisk: boolean;
           }> = [];
           for (let j = 0; j < batch.length; j++) {
             const d = downloads[j];
@@ -2457,42 +2678,66 @@ Return ok=true ONLY if it is a clean, bright, recognizable photograph showing th
 
           const { bestIndex, rejectedIndices } = await selectBestCleanPhotoIndex(
             ai,
-            valid.map((v) => ({ buffer: v.buffer, ext: v.ext })),
-            'product'
+            valid.map((v) => ({ buffer: v.buffer, ext: v.ext, name: v.entry.candidate.name })),
+            'product',
+            cleanedQuery
           );
+          const rejectedSet = new Set(rejectedIndices);
           for (const rIdx of rejectedIndices) {
             setBoundedCache(cleanPhotoVerdictCache, `prod:${valid[rIdx].entry.candidate.hash}`, false, 600);
           }
 
-          if (bestIndex >= 0 && valid[bestIndex]) {
-            const winner = valid[bestIndex];
-            setBoundedCache(cleanPhotoVerdictCache, `prod:${winner.entry.candidate.hash}`, true, 600);
-            const safeFilename = `auto_${winner.entry.candidate.hash}.${winner.ext}`;
-            const destPath = path.resolve(productsDir, safeFilename);
-            if (!destPath.startsWith(productsDir + path.sep)) continue;
-            if (!winner.alreadyOnDisk) {
-              await fs.promises.writeFile(destPath, winner.buffer);
+          // Try the Vision winner first, then any other non-rejected candidate in the batch if cutout fails sanity check
+          const tryOrder: number[] = [];
+          if (bestIndex >= 0 && valid[bestIndex]) tryOrder.push(bestIndex);
+          for (let idx = 0; idx < valid.length; idx++) {
+            if (idx !== bestIndex && !rejectedSet.has(idx)) tryOrder.push(idx);
+          }
+
+          for (const candIdx of tryOrder) {
+            const winner = valid[candIdx];
+            if (!fallbackPlain) fallbackPlain = winner;
+            const cutout = await removeBackgroundAndFitToCard(winner.buffer, winner.ext);
+            if (cutout.ok && cutout.buffer) {
+              setBoundedCache(cleanPhotoVerdictCache, `prod:${winner.entry.candidate.hash}`, true, 600);
+              const safeFilename = `auto_${winner.entry.candidate.hash}_nobg.webp`;
+              const destPath = path.resolve(productsDir, safeFilename);
+              if (!destPath.startsWith(productsDir + path.sep)) continue;
+              await fs.promises.writeFile(destPath, cutout.buffer);
+              return {
+                url: `/assets/products/${safeFilename}`,
+                source,
+                matchedName: winner.entry.candidate.name,
+                totalMatches: list.length,
+                currentIndex: winner.entry.originalIndex,
+                backgroundRemoved: true,
+              };
             }
+          }
+        }
+
+        // Last-resort fallback if every photo was an extreme close-up: trim & fit into 600x600 transparent card
+        if (fallbackPlain) {
+          const fittedBytes = await fitPlainImageToCard(fallbackPlain.buffer, fallbackPlain.ext);
+          const safeFilename = `auto_${fallbackPlain.entry.candidate.hash}_nobg.webp`;
+          const destPath = path.resolve(productsDir, safeFilename);
+          if (destPath.startsWith(productsDir + path.sep)) {
+            await fs.promises.writeFile(destPath, fittedBytes);
+            setBoundedCache(cleanPhotoVerdictCache, `prod:${fallbackPlain.entry.candidate.hash}`, true, 600);
             return {
               url: `/assets/products/${safeFilename}`,
               source,
-              matchedName: winner.entry.candidate.name,
+              matchedName: fallbackPlain.entry.candidate.name,
               totalMatches: list.length,
-              currentIndex: winner.entry.originalIndex,
+              currentIndex: fallbackPlain.entry.originalIndex,
+              backgroundRemoved: false,
             };
           }
         }
         return null;
       };
 
-      const offWinner = await tryCandidateList(candidates, 'openfoodfacts');
-      if (offWinner) {
-        setBoundedCache(productImageSearchCache, resultCacheKey, offWinner, 400);
-        res.json(offWinner);
-        return;
-      }
-
-      // Wikipedia candidates were already fetched in parallel! Filter rejected hashes & run fast batch check
+      // Filter Wikipedia candidates that aren't cached as rejected
       const wikiPrepared = wikiRawCandidates
         .map((c) => ({
           ...c,
@@ -2500,11 +2745,44 @@ Return ok=true ONLY if it is a clean, bright, recognizable photograph showing th
         }))
         .filter((c) => cleanPhotoVerdictCache.get(`prod:${c.hash}`) !== false);
 
-      const wikiWinner = await tryCandidateList(wikiPrepared, 'wikipedia');
-      if (wikiWinner) {
-        setBoundedCache(productImageSearchCache, resultCacheKey, wikiWinner, 400);
-        res.json(wikiWinner);
+      // For single-word raw staples/produce (e.g. Tomato, Sugar, Onion, Potato, Mango, Salt),
+      // prefer an exact Wikipedia photo when top OFF score is low (e.g. snacks/bagels) or missing.
+      const topOffScore = candidates[0]?.score ?? 0;
+      const preferWikiFirst =
+        queryTokens.length === 1 &&
+        wikiPrepared.length > 0 &&
+        wikiPrepared[0].name.toLowerCase() === cleanedQuery.toLowerCase() &&
+        topOffScore < 135;
+
+      if (preferWikiFirst) {
+        const wikiWinner = await tryCandidateList(wikiPrepared, 'wikipedia');
+        if (wikiWinner) {
+          setBoundedCache(productImageSearchCache, resultCacheKey, wikiWinner, 400);
+          res.json(wikiWinner);
+          return;
+        }
+      }
+
+      // Filter out heavily penalized snack mismatches if exact produce/staple failed
+      const usableOffCandidates =
+        queryTokens.length === 1 && wikiPrepared.length > 0
+          ? candidates.filter((c) => c.score >= 80)
+          : candidates;
+
+      const offWinner = await tryCandidateList(usableOffCandidates, 'openfoodfacts');
+      if (offWinner) {
+        setBoundedCache(productImageSearchCache, resultCacheKey, offWinner, 400);
+        res.json(offWinner);
         return;
+      }
+
+      if (!preferWikiFirst) {
+        const wikiWinner = await tryCandidateList(wikiPrepared, 'wikipedia');
+        if (wikiWinner) {
+          setBoundedCache(productImageSearchCache, resultCacheKey, wikiWinner, 400);
+          res.json(wikiWinner);
+          return;
+        }
       }
 
       res.json({ url: null, source: 'none', totalMatches: 0, currentIndex: 0 });

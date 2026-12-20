@@ -2327,16 +2327,54 @@ export async function upsertShopInventoryItem(
   shopId: StoreId,
   payload: UpsertInventoryPayload
 ): Promise<void> {
-  const invRef = doc(db, 'shops', shopId, 'inventory', payload.productId);
-  const safeBaseStock = Math.max(0, Math.round(payload.stockBaseQty));
-  const safeMinAlert = Math.max(0, Math.round(payload.minAlertBaseQty));
-  const baseUnit = getBaseUnitForSellingUnit(payload.sellingUnit);
-  const roundedPrice = Math.max(0, Math.round(payload.price * 100) / 100);
+  await auth.authStateReady();
+  const normalizedShopId = String(shopId || '').trim().toLowerCase() as StoreId;
+  const safeProductId = String(payload.productId || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 80);
+
+  if (!isValidShopSlug(normalizedShopId)) {
+    throw new Error('Invalid shop identifier. Please sign in again and retry.');
+  }
+  if (safeProductId.length < 2) {
+    throw new Error('Invalid product identifier. Please try a different product name.');
+  }
+
+  const invRef = doc(db, 'shops', normalizedShopId, 'inventory', safeProductId);
+  const allowedUnits: SellingUnit[] = ['g', 'kg', 'ml', 'L', 'pcs', 'pkt', 'other'];
+  const safeSellingUnit: SellingUnit = allowedUnits.includes(payload.sellingUnit)
+    ? payload.sellingUnit
+    : 'pcs';
+  const safeBaseStock = Math.max(
+    0,
+    Math.min(100000000, Math.round(Number.isFinite(payload.stockBaseQty) ? payload.stockBaseQty : 0))
+  );
+  const safeMinAlert = Math.max(
+    0,
+    Math.min(10000000, Math.round(Number.isFinite(payload.minAlertBaseQty) ? payload.minAlertBaseQty : 0))
+  );
+  const baseUnit = getBaseUnitForSellingUnit(safeSellingUnit);
+  const rawPrice = Number.isFinite(payload.price) ? payload.price : 0;
+  const roundedPrice = Math.max(0, Math.min(100000, Math.round(rawPrice * 100) / 100));
   const isUnpriced = Boolean(payload.priceUnavailable) || roundedPrice <= 0;
+  const safePriceUnitBaseQty = Math.max(
+    1,
+    Math.min(100000, Math.round(Number.isFinite(payload.priceUnitBaseQty) ? payload.priceUnitBaseQty : 1))
+  );
+  const safeMinOrderBaseQty = Math.max(
+    1,
+    Math.min(100000, Math.round(Number.isFinite(payload.minOrderBaseQty) ? payload.minOrderBaseQty : 1))
+  );
+  const safeStepBaseQty = Math.max(
+    1,
+    Math.min(100000, Math.round(Number.isFinite(payload.stepBaseQty) ? payload.stepBaseQty : 1))
+  );
 
   const docData: Record<string, unknown> = {
-    productId: payload.productId,
-    storeId: shopId,
+    productId: safeProductId,
+    storeId: normalizedShopId,
     stockQty: safeBaseStock,
     stockBaseQty: safeBaseStock,
     price: isUnpriced ? 0 : roundedPrice,
@@ -2344,11 +2382,11 @@ export async function upsertShopInventoryItem(
     available: Boolean(payload.available) && safeBaseStock > 0 && !payload.deleted,
     minStockAlert: safeMinAlert,
     minAlertBaseQty: safeMinAlert,
-    sellingUnit: payload.sellingUnit,
+    sellingUnit: safeSellingUnit,
     baseUnit,
-    priceUnitBaseQty: Math.max(1, Math.round(payload.priceUnitBaseQty)),
-    minOrderBaseQty: Math.max(1, Math.round(payload.minOrderBaseQty)),
-    stepBaseQty: Math.max(1, Math.round(payload.stepBaseQty)),
+    priceUnitBaseQty: safePriceUnitBaseQty,
+    minOrderBaseQty: safeMinOrderBaseQty,
+    stepBaseQty: safeStepBaseQty,
     updatedAt: serverTimestamp(),
   };
 
@@ -2377,7 +2415,10 @@ export async function upsertShopInventoryItem(
     docData.brandName = payload.brandName.trim().slice(0, 100);
   }
   if (payload.category) {
-    docData.category = String(payload.category).trim().slice(0, 80);
+    const cleanCat = String(payload.category).trim().slice(0, 80);
+    if (cleanCat.length >= 2) {
+      docData.category = cleanCat;
+    }
   }
   if (payload.subcategory !== undefined && payload.subcategory.trim()) {
     docData.subcategory = payload.subcategory.trim().slice(0, 80);
@@ -2392,7 +2433,10 @@ export async function upsertShopInventoryItem(
     docData.unitKn = payload.unitKn.trim().slice(0, 40);
   }
   if (payload.image && payload.image.trim()) {
-    docData.image = payload.image.trim().slice(0, 300);
+    const cleanImg = payload.image.trim();
+    if (!cleanImg.startsWith('data:image/')) {
+      docData.image = cleanImg.slice(0, 300);
+    }
   }
   if (payload.imageFormat && ['jpg', 'jpeg', 'png'].includes(payload.imageFormat.toLowerCase())) {
     docData.imageFormat = payload.imageFormat.toLowerCase();
@@ -2409,22 +2453,69 @@ export async function upsertShopInventoryItem(
   if (payload.baseIdentity && payload.baseIdentity.trim()) {
     docData.baseIdentity = payload.baseIdentity.trim().slice(0, 60);
   } else if (payload.isCustom && payload.nameEn) {
-    docData.baseIdentity = payload.nameEn
+    const derivedIdentity = payload.nameEn
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
       .slice(0, 48);
+    if (derivedIdentity) {
+      docData.baseIdentity = derivedIdentity;
+    }
   }
 
+  const errPath = `shops/${normalizedShopId}/inventory/${safeProductId}`;
   try {
-    const batch = writeBatch(db);
-    batch.set(invRef, docData);
-    await batch.commit();
+    await setDoc(invRef, docData);
   } catch (err) {
-    handleFirestoreError(
-      err,
-      OperationType.WRITE,
-      `shops/${shopId}/inventory/${payload.productId}`
-    );
+    const rawMsg = err instanceof Error ? err.message : String(err ?? '');
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code ?? '')
+        : '';
+    const isPermDenied =
+      code === 'permission-denied' ||
+      rawMsg.toLowerCase().includes('missing or insufficient permissions');
+
+    if (isPermDenied && auth.currentUser) {
+      const errInfo = logFirestoreError(err, OperationType.WRITE, errPath);
+      const user = auth.currentUser;
+      try {
+        const [shopSnap, userSnap] = await Promise.all([
+          getDoc(doc(db, 'shops', normalizedShopId)).catch(() => null),
+          getDoc(doc(db, 'users', user.uid)).catch(() => null),
+        ]);
+        if (userSnap?.exists()) {
+          const uData = userSnap.data();
+          if (uData?.role === 'customer') {
+            throw new Error(
+              `Permission denied for "${errPath}": signed in as a Customer account. Please sign in with your Shop Owner account.`
+            );
+          }
+          const boundShopId =
+            typeof uData?.shopId === 'string' ? uData.shopId.trim().toLowerCase() : '';
+          if (boundShopId && boundShopId !== normalizedShopId) {
+            throw new Error(
+              `Permission denied for "${errPath}": your account is bound to "shops/${boundShopId}".`
+            );
+          }
+        }
+        if (shopSnap?.exists()) {
+          const docOwnerUid = String(shopSnap.data()?.ownerUid ?? '').trim();
+          if (!docOwnerUid || docOwnerUid !== user.uid) {
+            throw new Error(
+              `Permission denied for "${errPath}": signed-in account does not match the owner of this shop.`
+            );
+          }
+        }
+      } catch (diagErr) {
+        if (diagErr instanceof Error && diagErr.message.startsWith('Permission denied for')) {
+          throw diagErr;
+        }
+      }
+      throw new Error(JSON.stringify(errInfo));
+    }
+
+    handleFirestoreError(err, OperationType.WRITE, errPath);
   }
 }
 

@@ -488,8 +488,9 @@ export const ShopOwnerPortal: React.FC<ShopOwnerPortalProps> = ({
       const slug = payload.nameEn
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, '-')
-        .replace(/^-|-$/g, '')
-        .slice(0, 32);
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 32)
+        .replace(/-+$/g, '');
       const productId = `custom-${slug || 'item'}-${Date.now().toString(36)}`;
 
       await upsertShopInventoryItem(ownedShopId, {
@@ -543,9 +544,9 @@ export const ShopOwnerPortal: React.FC<ShopOwnerPortalProps> = ({
           : `Added "${payload.nameEn}" to ${ownedStore?.nameEn}`
       );
     } catch (err) {
-      setPortalError(
-        formatFirestoreErrorForUi(err, 'Could not add product.')
-      );
+      const uiMessage = formatFirestoreErrorForUi(err, 'Could not add product.');
+      setPortalError(uiMessage);
+      throw new Error(uiMessage);
     }
   };
 

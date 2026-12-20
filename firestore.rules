@@ -97,14 +97,24 @@ service cloud.firestore {
         || userDocData().shopId == shopId;
     }
 
+    function hasMatchingOwner(shopData) {
+      return ('ownerUid' in shopData) && shopData.ownerUid == request.auth.uid;
+    }
+
+    function isUserAllowedForShop(userData, shopId) {
+      return (!('role' in userData) || userData.role != 'customer')
+        && (!('shopId' in userData) || userData.shopId == '' || userData.shopId == null || userData.shopId == shopId);
+    }
+
     function isShopOwner(shopId) {
       return isSignedIn()
         && isValidShopId(shopId)
-        && isNotCustomerAccount()
-        && ownerBoundShopIdMatches(shopId)
         && exists(/databases/$(database)/documents/shops/$(shopId))
-        && ('ownerUid' in get(/databases/$(database)/documents/shops/$(shopId)).data)
-        && get(/databases/$(database)/documents/shops/$(shopId)).data.ownerUid == request.auth.uid;
+        && hasMatchingOwner(get(/databases/$(database)/documents/shops/$(shopId)).data)
+        && (
+          !exists(/databases/$(database)/documents/users/$(request.auth.uid))
+          || isUserAllowedForShop(get(/databases/$(database)/documents/users/$(request.auth.uid)).data, shopId)
+        );
     }
 
     function isValidCategory(cat) {
@@ -361,9 +371,9 @@ service cloud.firestore {
         && incoming().updatedAt == request.time;
     }
 
-    function isValidInventoryDoc(shopId, productId) {
-      return incoming().keys().hasAll(['productId', 'storeId', 'stockQty', 'price', 'available', 'minStockAlert', 'updatedAt'])
-        && incoming().keys().hasOnly([
+    function isValidInventoryDoc(d, shopId, productId) {
+      return d.keys().hasAll(['productId', 'storeId', 'stockQty', 'price', 'available', 'minStockAlert', 'updatedAt'])
+        && d.keys().hasOnly([
           'productId', 'storeId', 'stockQty', 'stockBaseQty', 'price', 'available',
           'minStockAlert', 'minAlertBaseQty', 'sellingUnit', 'baseUnit',
           'priceUnitBaseQty', 'minOrderBaseQty', 'stepBaseQty', 'customUnitLabel',
@@ -372,48 +382,45 @@ service cloud.firestore {
           'imageFormat', 'priceUnavailable', 'needsReview', 'sourcePdfHash',
           'createdAtMs', 'baseIdentity', 'lastOrderId', 'deleted', 'updatedAt'
         ])
-        && incoming().productId == productId
+        && d.productId == productId
         && isValidId(productId)
-        && incoming().productId.size() <= 80
-        && incoming().storeId == shopId
+        && productId.size() <= 80
+        && d.storeId == shopId
         && isValidShopId(shopId)
-        && incoming().stockQty is int
-        && incoming().stockQty >= 0 && incoming().stockQty <= 100000000
-        && (!('stockBaseQty' in incoming()) || (incoming().stockBaseQty is int && incoming().stockBaseQty >= 0 && incoming().stockBaseQty <= 100000000))
-        && incoming().price is number
-        && incoming().price >= 0 && incoming().price <= 100000
-        && (incoming().price > 0 || ('priceUnavailable' in incoming() && incoming().priceUnavailable == true))
-        && incoming().available is bool
-        && incoming().minStockAlert is int
-        && incoming().minStockAlert >= 0 && incoming().minStockAlert <= 10000000
-        && (!('minAlertBaseQty' in incoming()) || (incoming().minAlertBaseQty is int && incoming().minAlertBaseQty >= 0 && incoming().minAlertBaseQty <= 10000000))
-        && (!('sellingUnit' in incoming()) || isValidSellingUnit(incoming().sellingUnit))
-        && (!('baseUnit' in incoming()) || isValidBaseUnit(incoming().baseUnit))
-        && (!('priceUnitBaseQty' in incoming()) || (incoming().priceUnitBaseQty is int && incoming().priceUnitBaseQty >= 1 && incoming().priceUnitBaseQty <= 100000))
-        && (!('minOrderBaseQty' in incoming()) || (incoming().minOrderBaseQty is int && incoming().minOrderBaseQty >= 1 && incoming().minOrderBaseQty <= 100000))
-        && (!('stepBaseQty' in incoming()) || (incoming().stepBaseQty is int && incoming().stepBaseQty >= 1 && incoming().stepBaseQty <= 100000))
-        && (!('customUnitLabel' in incoming()) || (incoming().customUnitLabel is string && incoming().customUnitLabel.size() <= 30))
-        && (!('expiryDate' in incoming()) || (incoming().expiryDate is string && incoming().expiryDate.size() <= 20))
-        && (!('isCustom' in incoming()) || incoming().isCustom is bool)
-        && (!('nameEn' in incoming()) || (incoming().nameEn is string && incoming().nameEn.size() >= 1 && incoming().nameEn.size() <= 120))
-        && (!('nameKn' in incoming()) || (incoming().nameKn is string && incoming().nameKn.size() <= 120))
-        && (!('nameHi' in incoming()) || (incoming().nameHi is string && incoming().nameHi.size() <= 120))
-        && (!('brandName' in incoming()) || (incoming().brandName is string && incoming().brandName.size() <= 100))
-        && (!('category' in incoming()) || isValidCategory(incoming().category))
-        && (!('subcategory' in incoming()) || (incoming().subcategory is string && incoming().subcategory.size() <= 80))
-        && (!('packageSize' in incoming()) || (incoming().packageSize is string && incoming().packageSize.size() <= 40))
-        && (!('unitEn' in incoming()) || (incoming().unitEn is string && incoming().unitEn.size() >= 1 && incoming().unitEn.size() <= 40))
-        && (!('unitKn' in incoming()) || (incoming().unitKn is string && incoming().unitKn.size() <= 40))
-        && (!('image' in incoming()) || (incoming().image is string && incoming().image.size() <= 300))
-        && (!('imageFormat' in incoming()) || incoming().imageFormat in ['jpg', 'jpeg', 'png'])
-        && (!('priceUnavailable' in incoming()) || incoming().priceUnavailable is bool)
-        && (!('needsReview' in incoming()) || incoming().needsReview is bool)
-        && (!('sourcePdfHash' in incoming()) || (incoming().sourcePdfHash is string && incoming().sourcePdfHash.size() <= 64))
-        && (!('createdAtMs' in incoming()) || (incoming().createdAtMs is int && incoming().createdAtMs >= 0))
-        && (!('baseIdentity' in incoming()) || (incoming().baseIdentity is string && incoming().baseIdentity.size() <= 60))
-        && (!('lastOrderId' in incoming()) || (incoming().lastOrderId is string && incoming().lastOrderId.size() <= 64))
-        && (!('deleted' in incoming()) || incoming().deleted is bool)
-        && incoming().updatedAt == request.time;
+        && d.stockQty is int && d.stockQty >= 0 && d.stockQty <= 100000000
+        && (!('stockBaseQty' in d) || (d.stockBaseQty is int && d.stockBaseQty >= 0 && d.stockBaseQty <= 100000000))
+        && d.price is number && d.price >= 0 && d.price <= 100000
+        && (d.price > 0 || ('priceUnavailable' in d && d.priceUnavailable == true))
+        && d.available is bool
+        && d.minStockAlert is int && d.minStockAlert >= 0 && d.minStockAlert <= 10000000
+        && (!('minAlertBaseQty' in d) || (d.minAlertBaseQty is int && d.minAlertBaseQty >= 0 && d.minAlertBaseQty <= 10000000))
+        && (!('sellingUnit' in d) || isValidSellingUnit(d.sellingUnit))
+        && (!('baseUnit' in d) || isValidBaseUnit(d.baseUnit))
+        && (!('priceUnitBaseQty' in d) || (d.priceUnitBaseQty is int && d.priceUnitBaseQty >= 1 && d.priceUnitBaseQty <= 100000))
+        && (!('minOrderBaseQty' in d) || (d.minOrderBaseQty is int && d.minOrderBaseQty >= 1 && d.minOrderBaseQty <= 100000))
+        && (!('stepBaseQty' in d) || (d.stepBaseQty is int && d.stepBaseQty >= 1 && d.stepBaseQty <= 100000))
+        && (!('customUnitLabel' in d) || (d.customUnitLabel is string && d.customUnitLabel.size() <= 30))
+        && (!('expiryDate' in d) || (d.expiryDate is string && d.expiryDate.size() <= 20))
+        && (!('isCustom' in d) || d.isCustom is bool)
+        && (!('nameEn' in d) || (d.nameEn is string && d.nameEn.size() >= 1 && d.nameEn.size() <= 120))
+        && (!('nameKn' in d) || (d.nameKn is string && d.nameKn.size() <= 120))
+        && (!('nameHi' in d) || (d.nameHi is string && d.nameHi.size() <= 120))
+        && (!('brandName' in d) || (d.brandName is string && d.brandName.size() <= 100))
+        && (!('category' in d) || isValidCategory(d.category))
+        && (!('subcategory' in d) || (d.subcategory is string && d.subcategory.size() <= 80))
+        && (!('packageSize' in d) || (d.packageSize is string && d.packageSize.size() <= 40))
+        && (!('unitEn' in d) || (d.unitEn is string && d.unitEn.size() >= 1 && d.unitEn.size() <= 40))
+        && (!('unitKn' in d) || (d.unitKn is string && d.unitKn.size() <= 40))
+        && (!('image' in d) || (d.image is string && d.image.size() <= 300))
+        && (!('imageFormat' in d) || d.imageFormat in ['jpg', 'jpeg', 'png'])
+        && (!('priceUnavailable' in d) || d.priceUnavailable is bool)
+        && (!('needsReview' in d) || d.needsReview is bool)
+        && (!('sourcePdfHash' in d) || (d.sourcePdfHash is string && d.sourcePdfHash.size() <= 64))
+        && (!('createdAtMs' in d) || (d.createdAtMs is int && d.createdAtMs >= 0))
+        && (!('baseIdentity' in d) || (d.baseIdentity is string && d.baseIdentity.size() <= 60))
+        && (!('lastOrderId' in d) || (d.lastOrderId is string && d.lastOrderId.size() <= 64))
+        && (!('deleted' in d) || d.deleted is bool)
+        && d.updatedAt == request.time;
     }
 
     function isValidCostDoc(shopId, productId) {
@@ -773,11 +780,11 @@ service cloud.firestore {
         allow list: if isValidShopId(shopId);
 
         // Action 1: Verified shop owner creates inventory items (no getAfter/existsAfter)
-        allow create: if isValidInventoryDoc(shopId, productId)
+        allow create: if isValidInventoryDoc(request.resource.data, shopId, productId)
           && isShopOwner(shopId);
 
         // Action 2: Atomic initial stock creation & deduction strictly bound to creating a brand-new COD order in the same transaction
-        allow create: if isValidInventoryDoc(shopId, productId)
+        allow create: if isValidInventoryDoc(request.resource.data, shopId, productId)
           && isCustomerOrderBound()
           && isStandardSeedKeysOnly()
           && incoming().price > 0
@@ -785,11 +792,11 @@ service cloud.firestore {
           && (!('stockBaseQty' in incoming()) || incoming().stockBaseQty <= 10000000);
 
         // Action 1: Verified shop owner updates inventory items (no getAfter/existsAfter)
-        allow update: if isValidInventoryDoc(shopId, productId)
+        allow update: if isValidInventoryDoc(request.resource.data, shopId, productId)
           && isShopOwner(shopId);
 
         // Action 2: Atomic stock decrement strictly bound to creating a brand-new COD order in the same transaction
-        allow update: if isValidInventoryDoc(shopId, productId)
+        allow update: if isValidInventoryDoc(request.resource.data, shopId, productId)
           && isCustomerOrderBound()
           && (
             (

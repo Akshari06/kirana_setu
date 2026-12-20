@@ -1020,6 +1020,7 @@ export const OwnerInventoryTab: React.FC<OwnerInventoryTabProps> = ({
           if (seq !== lookupSeqRef.current || controller.signal.aborted) return;
           if (data?.url) {
             earlyPhotoShown = true;
+            newImageSourceRef.current = 'photo';
             setNewImage(data.url);
             setNewImageSource('photo');
             setPhotoTotalMatches(data.totalMatches ?? 1);
@@ -1312,6 +1313,12 @@ export const OwnerInventoryTab: React.FC<OwnerInventoryTabProps> = ({
       lastLookupKeyRef.current = '';
       lastProductRootRef.current = '';
       setShowAddForm(false);
+    } catch (err) {
+      setFormError(
+        err instanceof Error && err.message.trim()
+          ? err.message
+          : 'Could not add product. Please try again.'
+      );
     } finally {
       setAddingProduct(false);
     }
@@ -2014,7 +2021,7 @@ export const OwnerInventoryTab: React.FC<OwnerInventoryTabProps> = ({
           <div className="rounded-2xl border border-[#ECE7DC] bg-[#FCFBF7] p-3.5">
             <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div className="flex items-center gap-3.5 min-w-0">
-                <div className="relative flex h-28 w-28 shrink-0 items-center justify-center overflow-hidden rounded-2xl border border-[#E5DFD3] bg-white p-2 shadow-2xs">
+                <div className="relative flex h-28 w-28 shrink-0 items-center justify-center overflow-hidden rounded-2xl border border-[#E5DFD3] bg-white p-1.5 shadow-2xs">
                   {generatingNewImage || uploadingNewImage ? (
                     <Loader2 className="h-6 w-6 animate-spin text-[#236B48]" />
                   ) : (
