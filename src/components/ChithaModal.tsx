@@ -135,6 +135,7 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const cameraInputRef = useRef<HTMLInputElement | null>(null);
 
   // Sync default speech lang when UI language toggles
   useEffect(() => {
@@ -394,6 +395,14 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
         catalog,
         onProgress: (percent, stage) => setOcrProgress({ percent, stage }),
       });
+      if (result.unreadableHandwriting && result.items.length === 0) {
+        setOcrError(
+          lang === 'kn'
+            ? 'ಈ ಕೈಬರಹದ ಫೋಟೋವನ್ನು ಸಾಧನದಲ್ಲಿ ಸ್ಪಷ್ಟವಾಗಿ ಓದಲಾಗಲಿಲ್ಲ. ಬೆಳಕಿನಲ್ಲಿ ಹತ್ತಿರದ ಫೋಟೋ ತೆಗೆಯಿರಿ, ಧ್ವನಿ ಟೈಪಿಂಗ್ ಬಳಸಿ, ಅಥವಾ ಕೆಳಗೆ ಟೈಪ್ ಮಾಡಿ.'
+            : 'Could not read this handwritten photo accurately on your device (in-browser reading works best on clear printed lists). Try a closer photo in bright light, Voice Typing, or type the items below.'
+        );
+        return;
+      }
       applyExtractedOcrItems(result.items);
     };
 
@@ -500,7 +509,24 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
   const handleOpenCamera = async () => {
     setCameraError(null);
     setOcrError(null);
+
+    const isMobileOrTouch =
+      typeof window !== 'undefined' &&
+      (window.matchMedia?.('(pointer: coarse)').matches ||
+        /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || ''));
+
+    // On mobile browsers (or when embedded), native capture opens the phone camera
+    // directly with autofocus and without web getUserMedia permission denials.
+    if (isMobileOrTouch && cameraInputRef.current) {
+      cameraInputRef.current.click();
+      return;
+    }
+
     if (!navigator.mediaDevices?.getUserMedia) {
+      if (cameraInputRef.current) {
+        cameraInputRef.current.click();
+        return;
+      }
       setCameraError(
         'Camera capture is not supported in this browser. Please use Upload Image instead.'
       );
@@ -514,17 +540,15 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
       });
       streamRef.current = stream;
       setIsCameraOpen(true);
-    } catch (err: unknown) {
-      const name = err instanceof Error ? err.name : '';
-      if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
-        setCameraError(
-          'Camera permission was denied. Please allow camera access in your browser or use Upload Image.'
-        );
-      } else {
-        setCameraError(
-          'Could not access camera on this device. Please use Upload Image instead.'
-        );
+    } catch {
+      // Automatically fall back to native device camera/photo picker instead of dead-ending on permission denial
+      if (cameraInputRef.current) {
+        cameraInputRef.current.click();
+        return;
       }
+      setCameraError(
+        'Camera permission was denied. Please allow camera access in your browser or use Upload Image.'
+      );
     }
   };
 
@@ -910,6 +934,14 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
                   ref={fileInputRef}
                   type="file"
                   accept="image/*"
+                  onChange={handleImageFileUpload}
+                  className="hidden"
+                />
+                <input
+                  ref={cameraInputRef}
+                  type="file"
+                  accept="image/*"
+                  capture="environment"
                   onChange={handleImageFileUpload}
                   className="hidden"
                 />
